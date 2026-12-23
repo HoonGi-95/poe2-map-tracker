@@ -1,0 +1,90 @@
+/* 옵션 비교 화면(options-view.js). 메뉴와 상자, 표는 style.css. 색과 간격은 style.css의 변수를 쓴다. */
+
+/* ---- 거르기 */
+.opt-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); }
+.opt-controls .search { flex: 1 1 140px; max-width: 240px; }
+.opt-seg { display: inline-flex; border: 1px solid var(--bronze); border-radius: 6px; overflow: hidden; }
+.opt-seg-item { position: relative; cursor: pointer; }
+.opt-seg-item input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
+.opt-seg-item span { display: block; padding: 3px var(--s3); font-size: var(--fs-s); color: var(--text-2); }
+.opt-seg-item + .opt-seg-item span { border-left: 1px solid var(--bronze); }
+.opt-seg-item input:checked + span { color: #1a1408; background: var(--gold); font-weight: 700; }
+.opt-seg-item input:focus-visible + span { outline: 2px solid var(--text); outline-offset: -3px; }
+.opt-check { display: inline-flex; align-items: center; gap: var(--s1); font-size: var(--fs-s); color: var(--text-2); cursor: pointer; }
+.opt-seg-item.is-off { cursor: not-allowed; }
+.opt-seg-item.is-off span { color: var(--text-3); }
+.opt-sort-row { display: inline-flex; align-items: center; gap: var(--s2); }
+
+/* 자세한 수치의 차이 칸: 윗줄 차이, 아랫줄 비율(%) */
+.opt-m { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.3; }
+/* 믿을 만함: 채운 점과 빈 점 */
+.dots { display: inline-flex; gap: 4px; color: var(--gold); cursor: help; }
+.dots > span { width: 10px; height: 10px; border: 1.5px solid currentColor; border-radius: 50%; }
+.dots > .dot-on { background: currentColor; }
+.dots > .dot-off { color: var(--bronze-2); }
+.row-dim .dots { color: var(--text-2); }
+ul.dots-help { list-style: none; padding: 0; }
+
+/* ---- 옵션 표 */
+.opt-open {
+  display: inline-flex; align-items: center; gap: var(--s2); max-width: 100%; padding: 0; border: 0; background: none;
+  font: inherit; color: var(--text); cursor: pointer; text-align: left;
+}
+.opt-open:hover .opt-label { color: var(--gold-2); text-decoration: underline; }
+.opt-label { min-width: 0; overflow-wrap: anywhere; }
+.data .row-dim .opt-open { color: var(--text-2); }
+.opt-kind {
+  flex: none; font-size: 11px; padding: 0 5px; border: 1px solid var(--line); border-radius: var(--radius);
+  color: var(--text-2); background: rgba(0, 0, 0, 0.35); font-weight: 500;
+}
+.opt-kind-tablet { border-color: var(--bronze); }
+.opt-kind-waystone { border-color: #3c4a66; color: #8f9fd0; }
+/* 구간이 0을 넘지 않는 차이: 부호를 글자(+/−)로도 보이므로 색만으로 구분하지 않는다 */
+.opt-up { color: var(--good); }
+.opt-down { color: var(--crit-2); }
+.opt-clear { font-weight: 700; }
+
+/* 표의 옵션 칸은 줄바꿈한다(문구가 길어도 다른 칸이 밀리지 않게) */
+.data tbody th.opt-name { white-space: normal; min-width: 190px; }
+.opt-card { padding: var(--s2) var(--s3) var(--s3); }
+.opt-card > .card-head { padding: var(--s2) var(--s3) 0; }
+.opt-card .data tbody tr > * { padding-top: 9px; padding-bottom: 9px; }
+.opt-more { margin: var(--s2) var(--s3) 0; }
+.opt-name .tag { margin-left: var(--s2); }
+
+/* ---- 고른 옵션 */
+.opt-detail { border-color: var(--bronze-2); scroll-margin-top: 80px; }
+.opt-detail h3 { overflow-wrap: anywhere; scroll-margin-top: 90px; }
+.opt-detail h3:focus { outline: none; }
+.opt-slot:empty { display: none; }
+.opt-facts { display: grid; grid-template-columns: max-content 1fr; gap: 2px var(--s4); font-size: var(--fs-s); }
+.opt-facts div { display: contents; }
+.opt-facts dt { color: var(--text-2); }
+.opt-facts dd { margin: 0; color: var(--text); font-variant-numeric: tabular-nums; }
+
+/* 차이와 구간: 가운데가 0, 막대가 구간, 마름모가 차이 */
+.opt-iv-fig { margin: 0; max-width: 560px; }
+.opt-iv-title { display: block; margin-bottom: var(--s1); }
+.opt-iv { position: relative; height: 18px; border-bottom: 1px solid var(--line); }
+.opt-iv-zero { position: absolute; left: 50%; top: 0; bottom: -4px; width: 0; border-left: 1px dashed var(--text-3); }
+.opt-iv-range { position: absolute; top: 7px; height: 4px; border-radius: 2px; background: var(--bronze-2); }
+.opt-iv-dot {
+  position: absolute; top: 5px; width: 8px; height: 8px; margin-left: -4px; transform: rotate(45deg);
+  background: var(--gold-2); box-shadow: 0 0 0 2px var(--panel);
+}
+.opt-iv-axis { display: flex; justify-content: space-between; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 760px) {
+  /* 좁은 창: 종류 표시를 문구 아래로, 세 수치 칸이 옆으로 밀리지 않게 */
+  .opt-open { flex-direction: column; align-items: flex-start; gap: 2px; }
+  .data tbody th.opt-name { min-width: 100px; }
+  .opt-card { padding: var(--s1); }
+  .opt-seg { flex-wrap: wrap; }
+  .opt-facts { grid-template-columns: 1fr; }
+  .opt-facts dd { margin-bottom: var(--s1); }
+  .opt-card .data { font-size: var(--fs-s); }
+  .opt-card .data th, .opt-card .data td { padding-left: 5px; padding-right: 5px; }
+  .opt-card .data thead th { white-space: normal; word-break: keep-all; }
+  .opt-card .dots { gap: 2px; }
+  .opt-card .unit { display: none; }
+}

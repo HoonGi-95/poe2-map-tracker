@@ -1,0 +1,6 @@
+data/
+__pycache__/
+# 실행 파일 만들기(tools/build_exe.py)의 산출물. 저장소의 설정은 tools/poe2-tracker.spec
+build/
+dist/
+/*.spec

@@ -1,0 +1,113 @@
+"""저장해 둔 캡처 이미지에서 보상을 읽는다(분석).
+
+캡처할 때는 이미지만 저장하고, 분석은 stats 명령으로 나중에 한다. 맵핑 중에 무거운 인식을
+돌리지 않기 위해서다. 분석은 저장된 파일만 읽고 화면을 다시 캡처하지 않는다.
+경로석·서판·주얼로 알아본 칸은 보상에도 모름 칸에도 넣지 않고 뺀 칸으로만 남긴다(captures.excluded, 사용자 결정 2026-12-22, 23).
+여러 칸짜리 아이템(장비)도 직사각형 하나로 찾아 같은 곳에 남긴다(large.py).
+같은 캡처를 다시 분석하면 그 캡처의 보상을 새 결과로 바꾼다(가격은 묶음의 시세표에 있으므로 그대로다).
+"""
+import json
+import os
+
+from . import large
+from .capture import LocalGrid
+from .inventory import excluded_cells, to_records
+from .png import read_png
+from .report import excluded_text, kind_names
+from .store import ICON_KINDS, excluded_kinds
+
+
+def grid_from(g):
+    return LocalGrid(g["x"], g["y"], g["pitch"], g["cols"], g["rows"], g.get("left", 0), g.get("top", 0))
+
+
+def analyze(store, captures, image_dir, load_recognizer, now, log=print):
+    """captures: store.captures()의 결과. load_recognizer(grid) -> inventory.Recognizer.
+    (분석한 캡처 수, 모름 칸 수 합)."""
+    recognizers = {}
+    done = unknown = 0
+    for n, (cid, image, g) in enumerate(captures, 1):
+        path = os.path.join(image_dir, image)
+        try:
+            _, _, rows = read_png(path)
+        except OSError as err:
+            log(f"[분석] 캡처 #{cid}의 이미지를 읽지 못해 건너뜁니다: {err}")
+            continue
+        grid = grid_from(g)
+        if grid.cell not in recognizers:
+            recognizers[grid.cell] = load_recognizer(grid)
+        rec = recognizers[grid.cell]
+        read = rec.read(rows, grid, store.named_cells(cid))      # 다시 분석해도 손으로 정한 칸은 장비에 넣지 않는다
+        cells = to_records(read, rec.names, rec.excluded)
+        # 뺄 아이콘이 아직 없으면 그 종류는 가려 보지 않은 것으로 남고(judged), 받은 뒤 recheck가 모름 칸을 다시 본다
+        out = excluded_cells(read)
+        missed = store.save_rewards(cid, cells, now, out if out or rec.excluded else None, rec.judged)
+        unknown += missed
+        done += 1
+        log(f"[분석] {n}/{len(captures)} 캡처 #{cid}: 아이템 {len(cells) - missed}칸, 모름 {missed}칸"
+            + (f", {excluded_text(excluded_kinds([json.dumps(out)]))}" if out else ""))
+    return done, unknown
+
+
+def recheck(store, image_dir, load_matcher, log=print, kinds=ICON_KINDS):
+    """뺄 아이콘(경로석·서판·주얼, kinds)을 가려 보기 전에 분석한 캡처에서 모름 칸만 다시 보고, 그것이면 뺀다. 캡처마다 한 번만 한다
+    (한 뒤에는 captures.judged에 kinds가 남는다. kinds: 아이콘을 받아 둔 뺄 종류들). 다른 보상 줄은 건드리지 않고, 모름 칸이 다른 아이템으로 보여도 바꾸지 않는다.
+    사용자가 고친 적이 있는 칸은 store.unjudged가 빼고 준다. load_matcher(grid) -> (vision.Matcher, {아이콘 키: 뺄 아이템}).
+    (다시 본 캡처 수, 뺀 칸 수)."""
+    from . import vision
+
+    todo = store.unjudged(kinds)
+    look = [t for t in todo if t["cells"]]
+    if look:
+        log(f"지난 캡처 {len(look)}개의 모름 칸 {sum(len(t['cells']) for t in look)}개가 {kind_names(kinds)}인지 한 번 다시 봅니다.")
+    matchers = {}
+    done = removed = unread = 0
+    for t in todo:
+        out = {}
+        if t["cells"]:
+            try:
+                _, _, rows = read_png(os.path.join(image_dir, t["image"]))
+            except Exception:       # 없거나 깨진 파일(read_png는 여러 오류를 낸다). 가려 보지 않은 채로 둔다
+                unread += 1
+                continue
+            grid = grid_from(t["grid"])
+            if grid.cell not in matchers:
+                matchers[grid.cell] = load_matcher(grid)
+            matcher, excluded = matchers[grid.cell]
+            if not excluded:        # 서명이 아직 없다(아이콘을 하나도 받지 못함): 가려 보지 않은 채로 둔다
+                continue
+            # 분석 때 빈 칸이 아니라고 본 칸들이므로 밝기로 거르지 않는다(empty_below=0)
+            for row, col, m in vision.scan(rows, grid, matcher, 0, t["cells"], t["shifts"]):
+                if m.key in excluded:
+                    out[t["cells"][row, col]] = [row, col, excluded[m.key]["kind"]]
+            done += 1
+        removed += store.save_excluded(t["id"], t["taken_at"], out, kinds)
+    if look:
+        log(f"  모름 칸 {removed}개를 뺐습니다({kind_names(kinds)})."
+            + (f" 이미지를 읽지 못한 캡처 {unread}개는 그대로 두었습니다." if unread else ""))
+    return done, removed
+
+
+def recheck_large(store, image_dir, params, log=print):
+    """여러 칸짜리 아이템(장비)을 찾기 전에 분석한 캡처에서 한 번 찾아, 그 안의 모름 칸을 뺀다(large.find). 아이콘은 대조하지 않는다.
+    아는 칸의 보상 줄은 건드리지 않고(장비의 한 칸을 잘못 알아본 것이어도 --reanalyze로만 고쳐진다), 사용자가 고친 적이 있는 칸은 그대로 둔다.
+    (다시 본 캡처 수, 찾은 덩어리 수)."""
+    todo = store.unjudged((large.KIND,))
+    if any(t["cells"] for t in todo):
+        log(f"지난 캡처 {len(todo)}개에서 여러 칸짜리 아이템(장비)을 한 번 찾습니다.")
+    done = found = 0
+    for t in todo:
+        boxes = []
+        if t["cells"]:      # 모름 칸이 없으면 뺄 것이 없다
+            try:
+                _, _, rows = read_png(os.path.join(image_dir, t["image"]))
+            except Exception:       # 없거나 깨진 파일. 가려 보지 않은 채로 둔다
+                continue
+            boxes = large.find(rows, grid_from(t["grid"]), params, t["known"], t["named"])
+            done += 1
+        out = {t["cells"][at]: None for b in boxes for at in large.cells_of(b) if at in t["cells"]}
+        store.save_excluded(t["id"], t["taken_at"], out, (large.KIND,), [[b.row, b.col, large.KIND, b.rows, b.cols] for b in boxes])
+        found += len(boxes)
+    if found:
+        log(f"  장비 {found}개를 찾아 보상과 모름 칸에서 뺐습니다.")
+    return done, found

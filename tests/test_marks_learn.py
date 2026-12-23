@@ -1,0 +1,581 @@
+"""이 PC의 캡처로 글자 기준 모양 만들기(tracker/marks_learn.py, marks_files.py)와 [글자 모양] 화면의 서버 쪽.
+
+가짜 캡처는 시험용으로 그린 글자 모양(made_glyphs.MADE)으로 찍는다(시험의 Canvas와 같은 방식). 사용자의 캡처·스크린샷은 쓰지
+않는다. 게임 화면에서 뽑은 기준 모양 파일이 있는 PC에서는 만들기 시험을 그 모양으로도 돈다(이름이 GameGlyphs로 끝나는 시험).
+데이터 폴더는 시험마다 임시 폴더(POE2_TRACKER_DATA)."""
+import json
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from tracker import inventory, marks_files, marks_learn as ml, paths
+from tracker.marks import MarkReader, NoGlyphs
+from tracker.grid import Grid
+from tracker.png import write_png
+
+from made_glyphs import MADE, NO_REAL, REAL
+from test_editserver import ServerBase
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
+    CFG = json.load(f)
+
+CELL = 53
+NAVY = (8, 10, 40)
+WHITE = (240, 240, 236)
+BLACK = (0, 0, 0)
+MARGIN = 8
+LETTERS = MADE             # 지금 찍는 글자 모양. *GameGlyphs 시험만 바꾼다
+
+
+class Picture:
+    """가짜 캡처 한 장: cols x rows 칸(칸 간격 53, 둘레 8픽셀). 칸마다 개수와 등급 표시를 그린다."""
+
+    def __init__(self, cols, rows, fill=(20, 18, 14)):
+        self.cols, self.rows = cols, rows
+        self.w, self.h = 2 * MARGIN + cols * CELL, 2 * MARGIN + rows * CELL
+        self.px = [[fill] * self.w for _ in range(self.h)]
+
+    def origin(self, col, row):
+        return MARGIN + col * CELL, MARGIN + row * CELL
+
+    def rect(self, x0, y0, x1, y1, color):
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                self.px[y][x] = color
+
+    def glyph(self, name, x, y):
+        for dy, line in enumerate(LETTERS.glyphs[name]):
+            for dx, c in enumerate(line):
+                if c == "#":
+                    self.px[y + dy][x + dx] = WHITE
+                elif c == ".":
+                    self.px[y + dy][x + dx] = BLACK
+
+    def item(self, col, row, count="", mark="", icon=(60, 110, 200), overlap=None):
+        overlap = LETTERS.overlap if overlap is None else overlap
+        cx, cy = self.origin(col, row)
+        self.rect(cx + 1, cy + 1, cx + CELL - 1, cy + CELL - 1, NAVY)
+        self.rect(cx + 14, cy + 25, cx + 40, cy + 40, icon)      # 아이콘(글자에 닿지 않게)
+        x = cx + 4
+        for ch in count:                    # 이웃한 글자 상자는 overlap픽셀 겹친다(test_marks.Canvas와 같다)
+            self.glyph(ch, x, cy + 4)
+            x += len(LETTERS.glyphs[ch][0]) - overlap
+        right = cx + 48
+        for ch in reversed(mark):           # 오른쪽 아래, 이웃 글자 상자는 1픽셀 겹친다
+            g = LETTERS.glyphs[ch]
+            right -= len(g[0])
+            self.glyph(ch, right, cy + 46 - len(g))
+            right += 1
+        return self
+
+    def rows_rgba(self):
+        return [b"".join(bytes(c + (255,)) for c in line) for line in self.px]
+
+    def grid(self):
+        return {"x": MARGIN, "y": MARGIN, "pitch": float(CELL), "cols": self.cols, "rows": self.rows, "left": 0, "top": 0}
+
+    def save(self, path):
+        write_png(path, self.w, self.h, self.rows_rgba())
+
+
+# 캡처 둘: 첫째에 답하고 둘째로 확인한다. 첫째에 0~9와 I, V, X가 모두 든다
+FIRST = [("1", ""), ("20", "II"), ("34", ""), ("5", "III"), ("67", ""), ("89", "XVII"), ("1000", ""), ("12", "IX"),
+         ("7", ""), ("3", "")]
+SECOND = [("4", ""), ("98", "II"), ("250", ""), ("6", "XIX"), ("13", "III"), ("2", ""), ("77", ""), ("410", "XV")]
+
+
+def paint(cells, cols=5):
+    rows = (len(cells) + cols - 1) // cols
+    pic = Picture(cols, rows)
+    for i, (count, mark) in enumerate(cells):
+        pic.item(i % cols, i // cols, count, mark)
+    return pic
+
+
+def answers_for(cid, cells, cols=5):
+    return [{"capture_id": cid, "row": i // cols, "col": i % cols, "count": c or None, "mark": m or None}
+            for i, (c, m) in enumerate(cells)]
+
+
+class GameGlyphs:
+    """게임 화면에서 뽑은 기준 모양으로 같은 시험을 한 번 더."""
+
+    def setUp(self):
+        global LETTERS
+        LETTERS = REAL
+        self.addCleanup(self.back)
+        super().setUp()
+
+    @staticmethod
+    def back():
+        global LETTERS
+        LETTERS = MADE
+
+
+class TempData(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patcher = mock.patch.dict(os.environ, {paths.ENV: self.tmp})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class Learning(unittest.TestCase):
+    """칸을 자르고 기준 모양을 만들어 다른 칸을 읽는다(서버·파일 없이)."""
+
+    def setUp(self):
+        self.lay = ml.layouts(CFG, CELL)
+
+    def build(self, pic, cells):
+        rows = pic.rows_rgba()
+        items = []
+        for i, (count, mark) in enumerate(cells):
+            cx, cy = pic.origin(i % pic.cols, i // pic.cols)
+            items += [(i, rows, cx, cy, name, text) for name, text in (("count", count), ("mark", mark)) if text]
+        cuts, bad = ml.cut_all(items, self.lay)
+        self.assertEqual(bad, [])
+        return ml.build(CELL, cuts, self.lay, "now")
+
+    def test_learned_shapes_read_other_cells(self):
+        profile, problems = self.build(paint(FIRST), FIRST)
+        self.assertEqual(problems, [])
+        self.assertEqual(sorted(profile["count"]["glyphs"]), list("0123456789"))
+        self.assertEqual(sorted(profile["mark"]["glyphs"]), ["I", "V", "X"])
+        reader = MarkReader(profile, CELL)
+        pic = paint(SECOND)
+        rows = pic.rows_rgba()
+        for i, (count, mark) in enumerate(SECOND):
+            with self.subTest(count=count, mark=mark):
+                got = reader.read(rows, *pic.origin(i % 5, i // 5))
+                self.assertEqual((got.count, got.mark), (int(count), mark))
+
+    def test_learned_shapes_match_the_original_strokes(self):
+        profile, _ = self.build(paint(FIRST), FIRST)
+        for line in ("count", "mark"):
+            for ch, rows in profile[line]["glyphs"].items():
+                orig, new = ml._template_shape(LETTERS.glyphs[ch]), ml._template_shape(rows)
+                inter = len(orig[2] & new[2])
+                with self.subTest(ch=ch):      # 획 상자의 왼쪽 위를 맞춰 겹친 비율(이웃 글자가 덮은 1~2픽셀은 빠질 수 있다)
+                    self.assertGreaterEqual(inter / len(orig[2] | new[2]), 0.9)
+
+    def test_touching_digits_are_split(self):
+        pic = Picture(1, 1).item(0, 0, "11", overlap=2)      # 획끼리 닿는다
+        cut = ml.cut_cell(pic.rows_rgba(), MARGIN, MARGIN, self.lay["count"], "11")
+        self.assertEqual(cut.why, "")
+        self.assertEqual([s[0] for s in cut.samples], ["1", "1"])
+
+    def test_answer_with_wrong_length_is_not_used(self):
+        pic = Picture(1, 1).item(0, 0, "34")
+        cut = ml.cut_cell(pic.rows_rgba(), MARGIN, MARGIN, self.lay["count"], "3")
+        self.assertIn("맞추지 못했습니다", cut.why)
+
+    def test_no_glyph_in_the_area_is_not_used(self):
+        pic = Picture(1, 1).item(0, 0, "")
+        cut = ml.cut_cell(pic.rows_rgba(), MARGIN, MARGIN, self.lay["count"], "5")
+        self.assertIn("찾지 못했습니다", cut.why)
+
+    def test_swapped_answers_are_caught(self):
+        # 사용자가 3과 8을 바꿔 적었다: 같은 글자의 견본끼리 어긋나거나 두 글자가 같아져 만들지 않는다
+        cells = FIRST + [("8", ""), ("3", "")]
+        pic = paint(cells)
+        cuts = {"count": [], "mark": []}
+        for i, (count, _) in enumerate(cells):
+            text = {"8": "3", "3": "8"}.get(count, count) if i >= len(FIRST) else count
+            cx, cy = pic.origin(i % 5, i // 5)
+            cut = ml.cut_cell(pic.rows_rgba(), cx, cy, self.lay["count"], text)
+            if not cut.why:
+                cuts["count"].append(cut)
+        _, problems = ml.build(CELL, cuts, self.lay, "now")
+        self.assertTrue({p["letters"] for p in problems} & {"3", "8", "38"}, problems)
+
+    def test_shapes_group_same_digits(self):
+        shapes = ml.Shapes()
+        pic = paint([("3", ""), ("8", ""), ("3", ""), ("13", "")])
+        rows = pic.rows_rgba()
+        ids = []
+        for i in range(4):
+            f = ml.find_line(rows, *pic.origin(i, 0), self.lay["count"])
+            ids.append([shapes.add(ml.shape_of(u)) for u in f.units])
+        self.assertEqual(ids[0], ids[2])            # 3과 3은 같은 모양
+        self.assertNotEqual(ids[0], ids[1])         # 3과 8은 다른 모양
+        self.assertEqual(ids[3][1], ids[0][0])
+
+
+class IncompleteProfiles(unittest.TestCase):
+    """이 PC에서 만든 기준 모양에 글자가 빠졌으면 틀리게 읽지 않고 모름으로 둔다."""
+
+    def profile_without(self, count_letters, mark_letters):
+        p = json.loads(json.dumps(LETTERS.profile))
+        for ch in count_letters:
+            del p["count"]["glyphs"][ch]
+        for ch in mark_letters:
+            del p["mark"]["glyphs"][ch]
+        return p
+
+    def test_missing_digit_makes_counts_unknown(self):
+        reader = MarkReader(self.profile_without("0", ""), CELL)
+        pic = Picture(2, 1).item(0, 0, "7").item(1, 0, "")
+        rows = pic.rows_rgba()
+        self.assertIsNone(reader.count(rows, *pic.origin(0, 0)))
+        self.assertIsNone(reader.count(rows, *pic.origin(1, 0)))     # 숫자 없는 칸도 1개라고 하지 않는다
+
+    def test_no_roman_letters_makes_marks_unknown_not_empty(self):
+        reader = MarkReader(self.profile_without("", "IVX"), CELL)
+        pic = Picture(1, 1).item(0, 0, "3", "II")
+        got = reader.read(pic.rows_rgba(), *pic.origin(0, 0))
+        self.assertEqual((got.count, got.mark), (3, None))
+
+    def test_original_profile_is_complete(self):
+        reader = MarkReader(LETTERS.profile, CELL)
+        self.assertTrue(reader.counts_complete and reader.marks_usable)
+
+
+@unittest.skipUnless(REAL, NO_REAL)
+class LearningGameGlyphs(GameGlyphs, Learning):
+    pass
+
+
+@unittest.skipUnless(REAL, NO_REAL)
+class IncompleteProfilesGameGlyphs(GameGlyphs, IncompleteProfiles):
+    pass
+
+
+class Files(TempData):
+    def setUp(self):
+        super().setUp()
+        # 프로그램 폴더에 53px 기준 모양이 있는 PC(소스로 실행하는 개발 PC)를 흉내 낸다. 절대 경로면 ROOT에 붙지 않는다
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.program = os.path.join(folder, "marks-53px.json")
+        ml.save(MADE.profile, self.program)
+        self.cfg = dict(CFG, marks_path=self.program)
+
+    def test_data_folder_first_then_program_file_within_one_pixel(self):
+        cfg = {"marks_path": self.program}
+        self.assertEqual(marks_files.for_cell(cfg, ROOT, 53), (self.program, "program"))
+        self.assertEqual(marks_files.for_cell(cfg, ROOT, 54)[1], "program")
+        self.assertEqual(marks_files.for_cell(cfg, ROOT, 71), (None, None))     # 1440p: 53px 파일은 쓰지 않는다
+        ml.save({"cell": 71}, marks_files.data_file(71))
+        ml.save({"cell": 53}, marks_files.data_file(53))
+        self.assertEqual(marks_files.for_cell(cfg, ROOT, 71), (marks_files.data_file(71), "data"))
+        self.assertEqual(marks_files.for_cell(cfg, ROOT, 53), (marks_files.data_file(53), "data"))
+        self.assertEqual(marks_files.for_cell({"marks_path": "assets/none.json"}, ROOT, 40), (None, None))
+        self.assertTrue(marks_files.data_file(53).startswith(self.tmp))
+
+    def test_recognizer_waits_when_no_glyphs_for_that_cell(self):
+        fake = mock.Mock()
+        fake.exists.return_value = True
+        fake.signatures.return_value = {}
+        with mock.patch("tracker.gamedata.GameData", return_value=fake):
+            with self.assertRaises(inventory.NotReady) as ctx:
+                inventory.load_recognizer(dict(CFG, match={}), ROOT, mock.Mock(cell=71))
+        self.assertIn("71px", str(ctx.exception))
+        self.assertIn("[글자 모양]", str(ctx.exception))
+
+    def test_setup_window_status_text(self):
+        from tracker import __main__ as m
+        cfg = dict(CFG, marks_path="assets/none.json")
+        self.assertIn("아직 없습니다", m.glyph_status_text(cfg))           # 기록도 없음(DB를 만들지 않는다)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "runs.sqlite")))
+        self.assertIn("프로그램에 든 것", m.glyph_status_text(self.cfg))
+        self.assertIn("모양 없이 분석", m.glyph_status_text(dict(cfg, analyze_without_marks=[53])))
+        ml.save({"cell": 53}, marks_files.data_file(53))
+        self.assertIn("이 PC에서 만든 것", m.glyph_status_text(cfg))
+
+    def test_stats_defers_only_cells_without_glyphs(self):
+        from tracker import __main__ as m
+        caps = [(1, "a.png", {"pitch": 52.64}), (2, "b.png", {"pitch": 70.2}), (3, "c.png", {"pitch": 70.9})]
+        ready, waiting, without = m.split_by_marks(self.cfg, caps)
+        self.assertEqual(([c[0] for c in ready], waiting, without), ([1], {70: 1, 71: 1}, {}))
+
+    def test_review_53_cells_without_glyphs_wait_unless_chosen(self):
+        # 리뷰 #53의 재현: 소스 실행(53px 파일 있음)에서 52.64·53만 분석하고 70·71·35는 미룬다(기본).
+        # 사용자가 그 칸 크기를 '모양 없이 분석'으로 고르면 미루지 않는다(사용자 결정 2026-12-11)
+        from tracker import __main__ as m
+        caps = [(i, f"{i}.png", {"pitch": p}) for i, p in enumerate((52.64, 53, 70.2, 71, 35.1), 1)]
+        ready, waiting, without = m.split_by_marks(self.cfg, caps)
+        self.assertEqual([c[0] for c in ready], [1, 2])
+        self.assertEqual((waiting, without), ({70: 1, 71: 1, 35: 1}, {}))
+        cfg = dict(self.cfg, analyze_without_marks=[71, 35])
+        ready, waiting, without = m.split_by_marks(cfg, caps)
+        self.assertEqual([c[0] for c in ready], [1, 2, 4, 5])
+        self.assertEqual((waiting, without), ({70: 1}, {71: 1, 35: 1}))
+        cfg = dict(self.cfg, analyze_without_marks=[53])       # 기준 모양이 있는 크기는 고른 것과 상관없이 모양으로 읽는다
+        self.assertEqual(m.split_by_marks(cfg, caps[:2])[2], {})
+        for bad in ("71", None, [True, "x", 5000]):        # 손으로 고친 설정의 잘못된 값은 무시한다
+            self.assertEqual(marks_files.without_cells(dict(CFG, analyze_without_marks=bad)), set())
+
+    def test_recognizer_without_glyphs_reads_items_but_never_counts(self):
+        fake = mock.Mock()
+        fake.exists.return_value = True
+        fake.signatures.return_value = {}
+        fake.names_by_icon.return_value = {}
+        fake.excluded.return_value = {}
+        cfg = dict(CFG, marks_path="assets/none.json", analyze_without_marks=[71])
+        grid = mock.Mock(cell=71, pitch=71.0)
+        with mock.patch("tracker.gamedata.GameData", return_value=fake):
+            rec = inventory.load_recognizer(cfg, ROOT, grid, log=lambda _: None)
+            with self.assertRaises(inventory.NotReady):       # 고르지 않은 크기는 여전히 미룬다
+                inventory.load_recognizer(cfg, ROOT, mock.Mock(cell=40, pitch=40.0), log=lambda _: None)
+        self.assertIsInstance(rec.reader, NoGlyphs)
+        # 칸 둘: 아이템이 하나뿐인 아이콘(골라짐)과 등급으로 갈리는 아이콘(모름). 개수는 둘 다 모름(1개로 적지 않는다)
+        orb = [{"id": "c", "en": "Chaos Orb", "ko": "카오스 오브", "category": "Currency"},
+               {"id": "gc", "en": "Greater Chaos Orb", "ko": "상위 카오스 오브", "category": "Currency"}]
+        one = [{"id": "d", "en": "Divine Orb", "ko": "신성한 오브", "category": "Currency"}]
+        pic = Picture(2, 1).item(0, 0, "", "").item(1, 0, "", "II")      # 숫자 없는 칸(예전이면 1개로 읽힘)
+        hits = [(0, 0, mock.Mock(key="div")), (0, 1, mock.Mock(key="chaos"))]
+        with mock.patch("tracker.vision.scan", return_value=hits):
+            cells = inventory.read_inventory(pic.rows_rgba(), Grid(MARGIN, MARGIN, CELL, 2, 1), None, rec.reader,
+                                             {"div": one, "chaos": orb},
+                                             CFG["item_marks"])
+        self.assertEqual([(c.count, c.mark, c.item["id"] if c.item else None) for c in cells],
+                         [(None, None, "d"), (None, None, None)])
+
+
+def make_db(path, pictures, image_dir):
+    """판과 캡처만 있는 기록(완료 판, 분석 전). pictures: [Picture]. 캡처 id는 1부터."""
+    from tracker.store import Store
+    store = Store(path, "Standard")
+    db = store.db
+    db.execute("INSERT INTO batches (league, started_at) VALUES ('Standard', '2026-12-11 10:00:00')")
+    for i, pic in enumerate(pictures, 1):
+        db.execute("INSERT INTO runs (batch_id, area, seed, level, started_at, seconds, deaths, status)"
+                   " VALUES (1, 'MapX', ?, 80, ?, 60, 0, 'completed')", (i, f"2026-12-11 10:{i:02d}:00"))
+        name = f"cap{i}.png"
+        pic.save(os.path.join(image_dir, name))
+        db.execute("INSERT INTO captures (run_id, taken_at, image, grid, occupied) VALUES (?, ?, ?, ?, 0)",
+                   (i, f"2026-12-11 10:{i:02d}:30", name, json.dumps(pic.grid())))
+    db.commit()
+    return store
+
+
+class DeskFlow(TempData):
+    def setUp(self):
+        super().setUp()
+        self.images = os.path.join(self.tmp, "captures")
+        os.makedirs(self.images)
+        self.store = make_db(os.path.join(self.tmp, "runs.sqlite"), [paint(FIRST), paint(SECOND)], self.images)
+        self.addCleanup(self.store.db.close)
+        self.cfg = dict(CFG, marks_path="assets/none.json")     # 프로그램 폴더에 기준 모양이 없는 PC(실행 파일)
+        self.desk = ml.Desk(self.store.db, self.cfg, ROOT, self.images, lambda: "2026-12-11 11:00:00",
+                            capture_view=lambda c: {"id": c["id"]})
+
+    def test_scan_make_save_and_delete(self):
+        st = self.desk.status()
+        self.assertEqual((st["missing"], st["waiting"]), ([53], 2))
+        cells = self.desk.cells()
+        self.assertEqual(cells["cell"], 53)
+        self.assertEqual(cells["scanned"], 2)
+        found = {(c["capture_id"], c["row"], c["col"]) for c in cells["cells"]}
+        self.assertEqual(len(found), len(FIRST) + len(SECOND))      # 글자가 있는 칸만, 빈 칸은 없다
+        with_marks = sum(1 for c in cells["cells"] if c["mark"])
+        self.assertEqual(with_marks, sum(1 for _, m in FIRST + SECOND if m))
+        self.assertEqual(set(cells["captures"]), {"1", "2"})
+        # 첫 캡처의 칸에 답한다(캡처 id는 최근 것이 먼저라 1이 FIRST)
+        out = self.desk.make(53, answers_for(1, FIRST))
+        self.assertTrue(out["ok"], out.get("problems"))
+        self.assertTrue(out["saved"])
+        self.assertEqual(out["answered"]["wrong"], 0)
+        self.assertEqual(out["answered"]["same"], sum(1 for c, m in FIRST for t in (c, m) if t))
+        self.assertEqual(out["waiting"], 2)
+        reads = {(c["row"], c["col"]): c["count"] for c in out["others"]["cells"] if c["capture_id"] == 2}
+        self.assertEqual(reads, {(i // 5, i % 5): int(c) for i, (c, _) in enumerate(SECOND)})
+        self.assertEqual(out["others"]["doubtful"], 0)
+        self.assertNotIn("profile", out)
+        path = marks_files.data_file(53)
+        self.assertTrue(os.path.isfile(path))
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["made"]["answers"][0]["count"], "1")
+        self.assertEqual(self.desk.status()["missing"], [])
+        self.assertEqual(self.desk.cells()["answers"][1]["count"], "20")     # 다시 만들 때 채워 둘 답
+        self.assertTrue(self.desk.delete(53))
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(self.desk.delete(53))
+
+    def test_analyze_without_glyphs_setting(self):
+        settings_path = os.path.join(self.tmp, "settings.json")
+        st = self.desk.set_without(53, True)
+        self.assertEqual((st["missing"], st["without"], st["pending"], st["waiting"]), ([], [53], 2, 0))
+        self.assertTrue(st["cells"][0]["without"])
+        with open(settings_path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["analyze_without_marks"], [53])      # 이 PC의 설정(다음 stats가 읽는다)
+        self.assertEqual(self.desk.set_without(53, True)["without"], [53])      # 두 번 눌러도 하나
+        st = self.desk.set_without(53, False)
+        self.assertEqual((st["missing"], st["without"]), ([53], []))
+        for bad in (("x", True), (53, "yes"), (5, True)):
+            with self.assertRaises(ValueError):
+                self.desk.set_without(*bad)
+        # 글자 모양을 만들면 꺼진다: 그 뒤의 캡처는 만든 모양으로 읽는다
+        self.desk.set_without(53, True)
+        out = self.desk.make(53, answers_for(1, FIRST))
+        self.assertTrue(out["saved"] and out["without_off"])
+        with open(settings_path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["analyze_without_marks"], [])
+        self.assertEqual(self.desk.status()["without"], [])
+        with self.assertRaises(ValueError):          # 기준 모양이 있는 크기는 고를 수 없다
+            self.desk.set_without(53, True)
+
+    def test_unmeasured_cell_size_needs_digits_in_both_halves(self):
+        # 글자 배치를 잰 크기가 53이 아니라고 치면(예: 1440p 칸에서 만들 때) 답한 칸의 두 절반 모두 0~9가 있어야 한다
+        cfg = dict(self.cfg, marks_learn=dict(self.cfg["marks_learn"], checked_cells=[71]))
+        desk = ml.Desk(self.store.db, cfg, ROOT, self.images, lambda: "2026-12-11 11:00:00")
+        self.assertTrue(desk.cells(53)["strict"])
+        self.assertFalse(self.desk.cells(53)["strict"])
+        out = desk.make(53, answers_for(1, FIRST))      # 0~9가 한 번씩만 든 칸들: 절반에는 빠진 숫자가 있다
+        self.assertTrue(out["crossed"]["strict"] and out["crossed"]["short"])
+        self.assertFalse(out["ok"] or out["saved"])
+        self.assertFalse(os.path.exists(marks_files.data_file(53)))
+        out = self.desk.make(53, answers_for(1, FIRST))     # 잰 크기에서는 엄하게 보지 않는다
+        self.assertEqual((out["crossed"]["strict"], out["crossed"]["wrong"], out["saved"]), (False, 0, True))
+
+    def test_missing_digit_is_not_saved(self):
+        partial = [a for a in answers_for(1, FIRST) if "0" not in (a["count"] or "")]
+        out = self.desk.make(53, partial)
+        self.assertFalse(out["ok"] or out["saved"])
+        self.assertEqual(out["missing"]["count"], ["0"])
+        self.assertFalse(os.path.exists(marks_files.data_file(53)))
+
+    def test_wrong_answer_is_not_saved(self):
+        answers = answers_for(1, FIRST)
+        answers[2]["count"] = "43"      # 34인 칸에 43이라고 적었다
+        out = self.desk.make(53, answers)
+        self.assertFalse(out["saved"])
+        self.assertTrue(out["problems"] or out["answered"]["wrong"])
+        self.assertFalse(os.path.exists(marks_files.data_file(53)))
+
+    def test_bad_answers_are_refused(self):
+        for bad in ([{"capture_id": 1, "row": 0, "col": 0, "count": "1a"}],
+                    [{"capture_id": 1, "row": 0, "col": 0, "count": "0"}],
+                    [{"capture_id": 1, "row": 0, "col": 0, "mark": "IIZ"}],
+                    [{"capture_id": "x", "row": 0, "col": 0, "count": "1"}],
+                    "not a list"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.desk.make(53, bad)
+        with self.assertRaises(ValueError):
+            self.desk.make(53, [{"capture_id": 1, "row": 0, "col": 1, "mark": "II"}])   # 개수 답이 하나도 없다
+        with self.assertRaises(ValueError):
+            self.desk.make("53;", answers_for(1, FIRST))
+
+    def test_answer_for_another_cell_size_capture_is_unusable(self):
+        out = self.desk.make(53, answers_for(99, FIRST[:1]) + answers_for(1, FIRST))
+        self.assertTrue(out["ok"])
+        self.assertEqual({u["capture_id"] for u in out["unusable"]}, {99})
+
+    def test_recognizer_uses_the_made_file(self):
+        fake = mock.Mock()
+        fake.exists.return_value = True
+        fake.signatures.return_value = {}
+        fake.names_by_icon.return_value = {}
+        fake.excluded.return_value = {}
+        cfg = dict(self.cfg, match=dict(CFG["match"]))
+        with mock.patch("tracker.gamedata.GameData", return_value=fake):
+            with self.assertRaises(inventory.NotReady):                 # 만들기 전: 분석을 미룬다
+                inventory.load_recognizer(cfg, ROOT, mock.Mock(cell=53, pitch=52.64), log=lambda _: None)
+            self.desk.make(53, answers_for(1, FIRST))
+            self.assertEqual(marks_files.for_cell(self.cfg, ROOT, 53)[1], "data")
+            self.assertEqual(marks_files.for_cell(self.cfg, ROOT, 52)[1], "data")
+            rec = inventory.load_recognizer(cfg, ROOT, mock.Mock(cell=53, pitch=52.64), log=lambda _: None)
+        pic = paint(SECOND)
+        got = rec.reader.read(pic.rows_rgba(), *pic.origin(1, 0))          # 만든 모양으로 읽는다
+        self.assertEqual((got.count, got.mark), (98, "II"))
+
+
+@unittest.skipUnless(REAL, NO_REAL)
+class DeskFlowGameGlyphs(GameGlyphs, DeskFlow):
+    pass
+
+
+class WithoutWarnings(unittest.TestCase):
+    """'모양 없이 분석'을 고르기 전과 켠 뒤에, 개수를 적기 전까지 시간당 가치가 낮게 나온다는 것을 알린다(#53 다시 리뷰)."""
+
+    def read(self, name):
+        with open(os.path.join(ROOT, "web", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_confirm_and_notes_say_value_is_low_until_counts_are_typed(self):
+        view = self.read("glyphs-view.js")
+        self.assertIn("맵 시간만 들어가고 가치는 0으로 계산되어, 묶음의 시간당 가치와 옵션 비교가 실제보다 낮게 나옵니다", view)
+        self.assertRegex(view, r"window\.confirm\([^;]*\$\{WITHOUT_VALUE\}")      # 확인 창에 든다
+        self.assertIn("text: WITHOUT_VALUE_SHORT", view)                             # 켜진 상자
+        self.assertIn("text: WITHOUT_VALUE }", view)                                 # 켜기 전 상자
+        self.assertIn("시간당 가치가 낮게 나옵니다", self.read("app.js"))               # 머리 안내 줄
+
+
+class WatchStaysLight(unittest.TestCase):
+    def test_watch_side_does_not_import_glyph_learning(self):
+        import subprocess
+        code = ("import sys, tracker.__main__ as m, tracker.actions, tracker.capture, tracker.hotkeys, tracker.grid;"
+                "print(sorted(n for n in sys.modules if n.startswith('tracker')))")
+        out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True).stdout
+        self.assertIn("tracker.capture", out)
+        for heavy in ("tracker.marks_learn", "tracker.marks_files", "tracker.marks"):
+            self.assertNotIn(heavy + "'", out)
+
+
+class Endpoints(ServerBase):
+    """편집 서버의 /api/marks...: 길, 토큰, 잘못된 값. 만들기 자체는 DeskFlow에서 본다(여기서는 가짜 Desk)."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = self
+        self.desk = mock.Mock()
+        self.desk.status.return_value = {"setting_cell": 53, "cells": [], "missing": [], "waiting": 0}
+        self.desk.cells.return_value = {"cell": 53, "cells": []}
+        self.desk.make.return_value = {"ok": True, "saved": True}
+        self.desk.set_without.return_value = {"without": [71]}
+        self.desk.delete.return_value = True
+        self.server.site.marks = self.desk
+
+    def post(self, path, body, token=True):
+        hdrs = {"Origin": f"http://{self.host}"}
+        if token:
+            hdrs["X-Tracker-Token"] = self.base.server.token
+        status, _, raw = self.base.request("POST", path, body, hdrs)
+        return status, json.loads(raw)
+
+    def test_reading(self):
+        status, leagues = self.base.get("/api/leagues")
+        self.assertEqual((status, leagues["marks"]["setting_cell"]), (200, 53))
+        self.assertEqual(self.base.get("/api/marks")[0], 200)
+        self.assertEqual(self.base.get("/api/marks/cells?cell=71")[0], 200)
+        self.desk.cells.assert_called_with(71)
+        self.assertEqual(self.base.get("/api/marks/cells")[0], 200)
+        self.desk.cells.assert_called_with(None)
+        for bad in ("0", "abc", "1000", "53;"):
+            self.assertEqual(self.base.get(f"/api/marks/cells?cell={bad}")[0], 400)
+
+    def test_make_and_delete_need_the_token(self):
+        body = {"cell": 53, "answers": [{"capture_id": 1, "row": 0, "col": 0, "count": "3"}]}
+        self.assertEqual(self.post("/api/marks/make", body, token=False)[0], 403)
+        self.desk.make.assert_not_called()
+        self.assertEqual(self.post("/api/marks/make", body), (200, {"ok": True, "saved": True}))
+        self.desk.make.assert_called_with(53, body["answers"])
+        status, out = self.post("/api/marks/delete", {"cell": 53})
+        self.assertEqual((status, out["deleted"]), (200, True))
+        self.assertEqual(self.post("/api/marks/delete", {"cell": 53}, token=False)[0], 403)
+        self.assertEqual(self.post("/api/marks/without", {"cell": 71, "on": True}, token=False)[0], 403)
+        self.desk.set_without.assert_not_called()
+        self.assertEqual(self.post("/api/marks/without", {"cell": 71, "on": True}), (200, {"without": [71]}))
+        self.desk.set_without.assert_called_with(71, True)
+
+    def test_errors(self):
+        self.desk.make.side_effect = ValueError("답을 읽지 못했습니다")
+        status, out = self.post("/api/marks/make", {"cell": 53, "answers": []})
+        self.assertEqual(status, 400)
+        self.desk.make.side_effect = OSError("disk full")
+        self.assertEqual(self.post("/api/marks/make", {"cell": 53, "answers": []})[0], 500)
+        self.assertEqual(self.post("/api/marks/make", [1, 2])[0], 400)
+        self.base.server.site.marks = None
+        self.assertEqual(self.base.get("/api/marks")[0], 404)
+        self.assertEqual(self.post("/api/marks/delete", {"cell": 53})[0], 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

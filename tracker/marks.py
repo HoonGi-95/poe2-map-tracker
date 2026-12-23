@@ -1,0 +1,371 @@
+"""칸에 찍힌 글자를 읽는다: 왼쪽 위의 묶음 개수, 오른쪽 아래의 등급·레벨 표시.
+
+게임은 이 글자를 흰 획에 검은 테두리를 둘러 아이콘 위에 그린다. 그래서 글자의 기준 모양을
+'획이어야 하는 픽셀'과 '테두리(어두워야 하는) 픽셀'로 적어 두고, 칸 안의 정해진 영역에서
+가장 잘 맞는 자리를 찾는다. 테두리까지 보므로 밝은 아이콘 위에서도 글자와 아이콘이 갈린다.
+
+- 기준 모양과 영역(칸 크기 기준의 픽셀 위치)은 코드에 두지 않고 따로 둔 파일(`marks_path`)에서 읽는다.
+  게임 화면에서 뽑은 것이고 1080p(칸 53픽셀)에서만 쟀다.
+- 가장 잘 맞는 글자 하나를 먼저 찾고, 거기서 양옆으로 이어지는 글자를 붙여 나간다.
+- 틀리게 읽느니 '모름'으로 둔다. 다음 경우는 모름이다.
+  - 글자가 덜 맞거나, 다른 글자와 점수 차가 작을 때
+  - 읽은 글자 옆에 글자 비슷한 것이 더 있을 때(한 글자를 놓쳤을 수 있다)
+- 영역 어디에도 글자 비슷한 것이 없으면 '표시 없음'이다. 개수라면 1개다.
+"""
+import json
+import re
+from dataclasses import dataclass
+from typing import Optional
+
+INK_MIN = 110       # 글자 획: 가장 어두운 채널이 이 이상(흰색~밝은 회색)
+INK_SPREAD = 70     # 글자 획: 채널 사이 차이가 이 이하(색이 없음)
+DARK_MAX = 60       # 글자 테두리: 가장 밝은 채널이 이 이하
+HUE_INK_MIN = 150   # 색 있는 글자(쓸 수 없는 아이템의 빨간 표시 등): 가장 밝은 채널이 이 이상
+STRICT = 0.12       # 글자 하나가 맞았다고 볼 최대 어긋남 비율
+LOOSE = 0.30        # 이보다 덜 어긋나면 '글자 비슷한 것'이 있다고 본다
+MARGIN = 0.08       # 다른 글자가 이만큼 더 어긋나야 그 글자로 본다
+NEAR = 2            # 같은 자리를 두고 다투는 글자로 볼 거리(px)
+PAIR_MIN = 4        # 점수 차가 작은 두 글자를 가를 때: 이긴 쪽 편을 드는 픽셀이 이 이상이고
+PAIR_RATIO = 0.25   # 진 쪽 편을 드는 픽셀이 이긴 쪽의 이 비율 이하여야 한다
+JOIN = range(-1, 4)     # 이웃한 글자 상자가 겹치는 픽셀 수(테두리를 같이 쓰거나 획이 닿는다)
+LOOK = range(-4, 4)     # 더 붙은 글자가 있는지 살피는 범위. JOIN보다 넓다
+
+
+class _Glyph:
+    """기준 모양 하나. '#'는 획, '.'는 테두리, ' '는 보지 않는 픽셀."""
+
+    def __init__(self, name, rows):
+        self.name = name
+        self.h = len(rows)
+        self.w = max(len(r) for r in rows)
+        self.ink = [sum(1 << x for x, c in enumerate(r) if c == "#") for r in rows]
+        self.dark = [sum(1 << x for x, c in enumerate(r) if c == ".") for r in rows]
+        self.total = sum(v.bit_count() for v in self.ink + self.dark)
+        # 획이 많은 행부터 본다. 바탕은 대개 어두워 테두리 행은 아무 데서나 잘 맞으므로,
+        # 획 행을 먼저 봐야 맞지 않는 자리에서 일찍 멈춘다.
+        self.order = sorted(range(self.h), key=lambda r: -self.ink[r].bit_count())
+
+    def miss(self, area, x, y, limit=1.0):
+        """(x, y)에 놓았을 때 맞지 않는 픽셀의 비율. limit을 넘으면 계산을 멈추고 1을 넘는 값을 돌려준다."""
+        if x < 0 or y < 0 or x + self.w > area.w or y + self.h > area.h:
+            return 9.0
+        cap = limit * self.total
+        missed = 0
+        for r in self.order:
+            missed += (((self.ink[r] << x) & ~area.ink[y + r]).bit_count()
+                       + ((self.dark[r] << x) & ~area.dark[y + r]).bit_count())
+            if missed > cap:
+                return 9.0
+        return missed / self.total
+
+
+class _Area:
+    """칸 안의 한 영역. 행마다 획 픽셀과 테두리 픽셀을 비트로 가진다. 이미지 밖은 둘 다 아니다.
+    any_hue: 색이 있는 밝은 픽셀도 획으로 본다(빨간 글자가 있는지 살필 때)."""
+
+    def __init__(self, rows, x0, y0, w, h, any_hue=False):
+        self.w, self.h = w, h
+        self.ink, self.dark = [], []
+        height = len(rows)
+        width = len(rows[0]) // 4 if rows else 0
+        for y in range(y0, y0 + h):
+            ink = dark = 0
+            if 0 <= y < height:
+                row = rows[y]
+                for i in range(w):
+                    x = x0 + i
+                    if 0 <= x < width:
+                        r, g, b = row[4 * x], row[4 * x + 1], row[4 * x + 2]
+                        lo, hi = min(r, g, b), max(r, g, b)
+                        if (lo >= INK_MIN and hi - lo <= INK_SPREAD) or (any_hue and hi >= HUE_INK_MIN):
+                            ink |= 1 << i
+                        elif hi <= DARK_MAX:
+                            dark |= 1 << i
+            self.ink.append(ink)
+            self.dark.append(dark)
+
+
+UNKNOWN = None      # 읽지 못함
+
+
+@dataclass(frozen=True)
+class _Placed:
+    miss: float
+    glyph: _Glyph
+    x: int
+    y: int
+
+
+def _rows_at(p, y):
+    """놓인 글자 p의 (획, 테두리) 비트 중 영역의 y행에 걸치는 것."""
+    r = y - p.y
+    if 0 <= r < p.glyph.h:
+        return p.glyph.ink[r] << p.x, p.glyph.dark[r] << p.x
+    return 0, 0
+
+
+def _wins(area, a, b):
+    """비슷하게 맞은 두 글자 a, b를 둘이 다르게 말하는 픽셀만으로 가른다. a가 확실히 이기면 True.
+
+    3과 8처럼 대부분이 같은 글자는 전체 어긋남 비율로는 차이가 작다. 한쪽은 획, 다른 쪽은
+    테두리라고 하는 픽셀만 보면 화면이 어느 쪽인지 뚜렷하다.
+    """
+    for_a = for_b = 0
+    for y in range(min(a.y, b.y), max(a.y + a.glyph.h, b.y + b.glyph.h)):
+        a_ink, a_dark = _rows_at(a, y)
+        b_ink, b_dark = _rows_at(b, y)
+        ink, dark = area.ink[y], area.dark[y]
+        for_a += ((a_ink & b_dark & ink) | (a_dark & b_ink & dark)).bit_count()
+        for_b += ((a_ink & b_dark & dark) | (a_dark & b_ink & ink)).bit_count()
+    return for_a >= PAIR_MIN and for_b <= for_a * PAIR_RATIO
+
+
+class _Line:
+    """한 종류의 표시(개수 또는 등급). 영역과 글자 모양들."""
+
+    def __init__(self, spec, scale):
+        x0, y0, x1, y1 = spec["area"]
+        self.x0, self.y0 = round(x0 * scale), round(y0 * scale)
+        self.w, self.h = round(x1 * scale) - self.x0, round(y1 * scale) - self.y0
+        self.max_glyphs = spec["max_glyphs"]
+        self.anchor = spec["anchor"]
+        a, b = spec["anchor_at"]
+        self.anchor_at = (round(a * scale) - self.x0, round(b * scale) - self.x0)
+        self.glyphs = [_Glyph(name, rows) for name, rows in spec["glyphs"].items()]
+
+    def _best(self, area, spots, limit=LOOSE):
+        """spots: [(x, y)]. 글자마다 limit 안에서 가장 잘 맞은 자리, 어긋남 순."""
+        out = []
+        for g in self.glyphs:
+            best = None
+            for x, y in spots(g):
+                m = g.miss(area, x, y, limit if best is None else min(limit, best.miss))
+                if m <= limit and (best is None or m < best.miss):
+                    best = _Placed(m, g, x, y)
+            if best:
+                out.append(best)
+        return sorted(out, key=lambda p: p.miss)
+
+    def _decide(self, area, found):
+        """가장 잘 맞은 글자를 받아들일지. (글자, 계속 읽을지) 또는 모름이면 (None, False)."""
+        if not found:
+            return None, True           # 글자 비슷한 것도 없다: 여기서 끝
+        top = found[0]
+        if top.miss > STRICT:
+            return None, False          # 무언가 있지만 어느 글자인지 확실하지 않다
+        for other in found[1:]:
+            near = abs(other.x + other.glyph.w / 2 - top.x - top.glyph.w / 2) <= NEAR
+            if near and other.miss - top.miss < MARGIN and not _wins(area, top, other):
+                return None, False
+        return top, True
+
+    def _anchor_spots(self, g):
+        """첫 글자(왼쪽 정렬) 또는 끝 글자(오른쪽 정렬)가 놓일 수 있는 자리."""
+        a, b = self.anchor_at
+        for y in range(self.h - g.h + 1):
+            for edge in range(a, b + 1):
+                yield (edge if self.anchor == "left" else edge - g.w), y
+
+    def _next(self, area, line, right):
+        """line의 오른쪽(또는 왼쪽)에 붙은 글자. (글자, 계속 읽을지). 확실하지 않으면 (None, False)."""
+        end = line[-1] if right else line[0]
+
+        def x_at(g, k):     # 겹침 k: 다음 글자 상자가 앞 글자 상자에 k픽셀 겹친다
+            return end.x + end.glyph.w - k if right else end.x - g.w + k
+
+        def spots(overlaps):
+            return lambda g: ((x_at(g, k), end.y + dy) for k in overlaps for dy in (-1, 0, 1))
+
+        glyph, ok = self._decide(area, self._best(area, spots(JOIN)))
+        if glyph is not None or not ok:
+            return glyph, ok
+        # 바로 옆에는 없다. 조금 떨어진 곳에 글자 비슷한 것이 있으면 놓친 글자일 수 있으므로 모름
+        apart = [k for k in LOOK if k not in JOIN]
+        return None, not self._best(area, spots(apart))
+
+    def read(self, rows, cx, cy):
+        """칸(왼쪽 위 cx, cy)에서 이 표시를 읽는다. '' 표시 없음, 문자열, 또는 UNKNOWN."""
+        area = _Area(rows, cx + self.x0, cy + self.y0, self.w, self.h)
+        found = self._best(area, self._anchor_spots)
+        if not found:
+            # 흰 글자는 없다. 색 있는 글자(빨간 표시 등)가 뚜렷하면 표시 없음이 아니라 모름이다.
+            # 색 있는 밝은 픽셀은 아이콘에도 흔하므로 이쪽은 확실히 맞을 때만 본다.
+            colored = _Area(rows, cx + self.x0, cy + self.y0, self.w, self.h, any_hue=True)
+            return UNKNOWN if self._best(colored, self._anchor_spots, STRICT) else ""
+        seed, ok = self._decide(area, found)
+        if seed is None:
+            return UNKNOWN
+        line = [seed]
+        for right in (True, False):
+            while True:
+                glyph, ok = self._next(area, line, right)
+                if not ok:
+                    return UNKNOWN
+                if glyph is None:
+                    break
+                if right:
+                    line.append(glyph)
+                else:
+                    line.insert(0, glyph)
+                if len(line) > self.max_glyphs:
+                    return UNKNOWN
+        return "".join(p.glyph.name for p in line)
+
+
+@dataclass
+class CellMarks:
+    count: Optional[int]    # 묶음 개수. 숫자가 없으면 1, 읽지 못하면 None
+    mark: Optional[str]     # 오른쪽 아래 표시('' 없음, 'II', 'XIX' 등). 읽지 못하면 None
+
+
+CELL_TOLERANCE = 1  # 기준 모양의 칸 크기와 이만큼(px)까지 달라도 읽는다
+
+
+class MarkReader:
+    def __init__(self, profile, cell):
+        """profile: 기준 모양 파일의 내용. cell: 지금 칸 크기(px).
+
+        기준 모양은 크기를 바꾸지 않으므로, 칸 크기가 기준과 CELL_TOLERANCE보다 많이 다르면
+        (다른 해상도) 어느 글자도 맞지 않아 '표시 없음'(개수 1)으로 잘못 읽힌다. 그래서 그때는
+        읽지 않고 개수와 표시를 모두 모름으로 둔다. supported가 False면 이 경우다.
+        """
+        self.profile_cell = profile["cell"]
+        self.supported = abs(cell - profile["cell"]) <= CELL_TOLERANCE
+        scale = cell / profile["cell"]
+        self.count_line = _Line(profile["count"], scale)
+        self.mark_line = _Line(profile["mark"], scale)
+        # 이 PC에서 만든 기준 모양(marks_learn.py)은 글자가 다 없을 수 있다. 없는 글자는 '글자 비슷한 것'으로도 잡히지
+        # 않아 '표시 없음'(개수 1, 등급 없음)으로 잘못 읽히므로, 숫자가 하나라도 없으면 개수를, I가 없으면 등급 표시를
+        # 읽지 않고 모름으로 둔다. 없는 V·X는 pick_item이 readable로 가린다
+        names = {g.name for g in self.count_line.glyphs}
+        self.counts_complete = all(d in names for d in "0123456789")
+        self.marks_usable = "I" in self.mark_letters
+
+    @classmethod
+    def load(cls, path, cell):
+        with open(path, encoding="utf-8") as f:
+            return cls(json.load(f), cell)
+
+    def unsupported_message(self, cell):
+        return (f"칸 크기 {cell}px에 맞는 글자 기준 모양이 없습니다(기준은 {self.profile_cell}px). "
+                f"이 해상도에서는 개수와 등급 표시를 읽지 않고 '모름'으로 둡니다.")
+
+    def count(self, rows, x0, y0):
+        if not self.supported or not self.counts_complete:
+            return None
+        text = self.count_line.read(rows, x0, y0)
+        if text is UNKNOWN:
+            return None
+        if text == "":
+            return 1
+        if not text.isdigit() or text[0] == "0":
+            return None
+        return int(text)
+
+    def mark(self, rows, x0, y0):
+        if not self.supported or not self.marks_usable:
+            return UNKNOWN
+        return self.mark_line.read(rows, x0, y0)
+
+    def read(self, rows, x0, y0, need_mark=True):
+        return CellMarks(self.count(rows, x0, y0), self.mark(rows, x0, y0) if need_mark else None)
+
+    @property
+    def mark_letters(self):
+        return {g.name for g in self.mark_line.glyphs}
+
+
+class NoGlyphs:
+    """그 칸 크기의 글자 기준 모양이 없는데 사용자가 '모양 없이 분석'을 고른 때(docs/decisions.md 2026-12-11).
+    개수와 등급 표시를 하나도 읽지 않고 모두 모름으로 둔다. 칸 크기가 맞지 않는 기준 모양(supported가 False)과 같다:
+    아이콘으로 아이템은 고르고, 등급을 가려야 하는 아이템은 pick_item이 모름으로 둔다. '표시 없음 = 1개'로 읽는 일이 없다."""
+    supported = False
+    counts_complete = False
+    marks_usable = False
+    mark_letters = frozenset()
+
+    def __init__(self, cell):
+        self.cell = cell
+
+    def unsupported_message(self, cell):
+        return (f"칸 {cell}px의 글자 모양이 없어 글자 모양 없이 분석합니다(사용자가 고름). "
+                "아이템 종류는 알아보고 개수와 등급 표시는 '모름'으로 둡니다.")
+
+    def count(self, rows, x0, y0):
+        return None
+
+    def mark(self, rows, x0, y0):
+        return UNKNOWN
+
+    def read(self, rows, x0, y0, need_mark=True):
+        return CellMarks(None, UNKNOWN if need_mark else None)
+
+
+# ---- 표시로 같은 아이콘을 쓰는 아이템 중 하나 고르기
+
+ROMAN = (("X", 10), ("IX", 9), ("V", 5), ("IV", 4), ("I", 1))
+
+
+def to_roman(n):
+    out = ""
+    for letters, value in ROMAN:
+        while n >= value:
+            out += letters
+            n -= value
+    return out
+
+
+def from_roman(text):
+    """로마 숫자를 정수로. 올바른 표기가 아니면 None."""
+    if not text or any(c not in "IVX" for c in text):
+        return None
+    total, i = 0, 0
+    while i < len(text):
+        for letters, value in ROMAN:
+            if text.startswith(letters, i):
+                total += value
+                i += len(letters)
+                break
+    return total if to_roman(total) == text else None
+
+
+def pick_item(items, mark, rules, readable="IVX"):
+    """같은 아이콘을 쓰는 items 중 표시 mark에 맞는 하나. 정할 수 없으면 None.
+
+    rules(config의 item_marks):
+    - level_pattern: 영어 이름에서 레벨을 꺼내는 정규식. 모든 아이템이 맞으면 표시를 로마 숫자 레벨로 읽는다.
+    - tiers: {표시: 영어 이름 앞말}. 표시 없음('')은 앞말 없는 아이템이다.
+    readable: 기준 모양이 있는 로마 숫자 글자. 없는 글자(예: V)가 들어간 레벨은 읽은 것이
+              그 일부일 수 있으므로(XV를 X로) 그런 레벨과 헷갈릴 수 있는 표시는 모름으로 둔다.
+    """
+    if len(items) == 1:
+        return items[0]
+    if mark is None:
+        return None
+    pattern = re.compile(rules["level_pattern"])
+    levels = {}
+    for item in items:
+        found = pattern.search(item["en"])
+        if found is None:
+            levels = None
+            break
+        levels[int(found.group(1))] = item
+    if levels is not None:
+        level = from_roman(mark)
+        if level is None or level not in levels:
+            return None
+        hidden = [to_roman(n) for n in levels if set(to_roman(n)) - set(readable)]
+        if any(mark in numeral and mark != numeral for numeral in hidden):
+            return None
+        return levels[level]
+    prefixes = rules["tiers"]
+    if mark not in prefixes:
+        return None
+    named = [p for p in prefixes.values() if p]
+
+    def tier_of(item):
+        hits = [p for p in named if item["en"].startswith(p)]
+        return hits[0] if len(hits) == 1 else ("" if not hits else None)
+
+    chosen = [item for item in items if tier_of(item) == prefixes[mark]]
+    return chosen[0] if len(chosen) == 1 else None

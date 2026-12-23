@@ -1,0 +1,157 @@
+{
+  "log_path": "C:/Kakaogames/Path of Exile2/logs/KakaoClient.txt",
+  "log_path_candidates": [
+    "C:/Kakaogames/Path of Exile2/logs/KakaoClient.txt",
+    "C:/Program Files (x86)/Grinding Gear Games/Path of Exile 2/logs/Client.txt",
+    "C:/Program Files (x86)/Steam/steamapps/common/Path of Exile 2/logs/Client.txt"
+  ],
+  "map_area_prefixes": ["Map", "ExpeditionLogBook"],
+  "home_area_prefixes": ["Hideout"],
+  "excluded_area_prefixes": [],
+  "town_area_suffixes": ["_town"],
+  "campaign_area_prefixes": ["G1_", "G2_", "G3_", "G4_"],
+  "death_patterns": [
+    "^: .*사망",
+    "^: .*has been slain"
+  ],
+  "character_name": null,
+  "death_window_seconds": 120,
+  "hotkeys": {
+    "capture": "F3",
+    "toggle_batch": "Ctrl+F3",
+    "register": "F4"
+  },
+  "tablet_slots": 4,
+  "tablet_confirm_seconds": 10,
+  "atlas_masters": [
+    {"id": "doryani", "name": "도리아니"},
+    {"id": "jado", "name": "자도"},
+    {"id": "hilda", "name": "힐다"}
+  ],
+  "game_window_class": "POEWindowClass",
+  "hotkey_helper": true,
+  "register_sends_copy": true,
+  "batch_reminder_runs": 10,
+  "hotkey_reserved": {
+    "Alt+E": "가격 검색 오버레이(Alt+E)와 겹칩니다.",
+    "Alt+F4": "창을 닫는 키라 쓸 수 없습니다.",
+    "Ctrl+C": "아이템 텍스트를 복사하는 키라 쓸 수 없습니다.",
+    "Ctrl+V": "붙여넣기 키라 쓸 수 없습니다."
+  },
+  "overlay": {
+    "enabled": true,
+    "expanded_alpha": 0.75,
+    "collapsed_alpha": 0.9,
+    "popup_alpha": 0.95,
+    "collapse_after_seconds": 20,
+    "popup_seconds": 6,
+    "pinned": false,
+    "help_seen": false,
+    "capture_banner": true,
+    "next_step": true,
+    "icon_capture": true,
+    "capture_confirm": true,
+    "empty_capture_seconds": 20,
+    "x": null,
+    "y": null
+  },
+  "item_text": {
+    "class_label": "아이템 종류",
+    "rarity_label": "아이템 희귀도",
+    "classes": {"waystone": "경로석", "tablet": "서판"},
+    "rarities": {"일반": "normal", "마법": "magic", "희귀": "rare", "고유": "unique"},
+    "item_level_label": "아이템 레벨",
+    "corrupted": "타락",
+    "augmented": "(augmented)",
+    "mod_headers": {"implicit": "고정 속성 부여", "prefix": "접두어 속성 부여", "suffix": "접미어 속성 부여"},
+    "mod_tier": "등급",
+    "waystone_tier": "\\((\\d+)등급\\)",
+    "tablet_uses": "잔여 사용 횟수 (\\d+)회",
+    "waystone_summary": [
+      ["부활 횟수", "부활"],
+      ["아이템 희귀도", "희귀도"],
+      ["무리 규모", "무리"],
+      ["몬스터 희귀도", "몬스터 희귀도"],
+      ["경로석 출현 확률", "경로석"]
+    ]
+  },
+  "min_unit_divine": 0,
+  "league": "Standard",
+  "name_table_url": "https://raw.githubusercontent.com/Kvan7/Exiled-Exchange-2/master/renderer/public/data/ko/items.ndjson",
+  "league_list_url": "https://poe.ninja/poe2/api/economy/leagues",
+  "price_list_url": "https://poe.ninja/poe2/api/economy/exchange/current/overview?league={league}&type={type}",
+  "price_categories": [
+    "Currency",
+    "Fragments",
+    "Abyss",
+    "UncutGems",
+    "LineageSupportGems",
+    "Essences",
+    "SoulCores",
+    "Idols",
+    "Runes",
+    "Ritual",
+    "Expedition",
+    "Delirium",
+    "Breach",
+    "Verisium",
+    "Forgemarks"
+  ],
+  "exclude_items": [
+    {"kind": "waystone", "where": {"craftable.category": "Map"}},
+    {"kind": "tablet", "where": {"craftable.category": "TowerAugment"}},
+    {"kind": "tablet", "where": {"namespace": "UNIQUE"}, "base_of": "tablet"},
+    {"kind": "tablet", "where": {"namespace": "UNIQUE"}, "name_pattern": "\\bTablet\\b|서판"},
+    {"kind": "jewel", "where": {"craftable.category": "Jewel"}},
+    {"kind": "jewel", "where": {"namespace": "UNIQUE"}, "base_of": "jewel"}
+  ],
+  "large_items": {
+    "enabled": true,
+    "backgrounds": [[2, 2, 29], [43, 2, 2]],
+    "empty": [4, 4, 4],
+    "tolerance": 14,
+    "blank": 0.97,
+    "max_cols": 2,
+    "max_rows": 4
+  },
+  "ninja_icons": {
+    "categories": ["LineageSupportGems"],
+    "origin": "https://assets.poe.ninja",
+    "trim": 4
+  },
+  "user_agent": "poe2-tracker/0.1 (personal loot tracker; contact: https://github.com/HoonGi-95/poe2-map-tracker)",
+  "request_delay_seconds": 0.2,
+  "price_list_delay_seconds": 1.0,
+  "price_list_min_age_minutes": 60,
+  "inventory_grid_screen": [0, 0, 1920, 1080],
+  "inventory_grid": {
+    "x": 1271,
+    "y": 590,
+    "pitch": 52.64,
+    "cols": 10,
+    "rows": 5
+  },
+  "marks_path": "assets/marks-53px.json",
+  "analyze_without_marks": [],
+  "marks_learn": {
+    "checked_cells": [53],
+    "layout": {
+      "cell": 53,
+      "count": {"area": [0, 0, 46, 23], "anchor": "left", "anchor_at": [0, 10], "max_glyphs": 4,
+                "letters": "0123456789", "ink_height": 11},
+      "mark": {"area": [14, 25, 52, 52], "anchor": "right", "anchor_at": [42, 52], "max_glyphs": 5,
+               "letters": "IVX", "ink_height": 10}
+    },
+    "scan_captures": 40,
+    "scan_cells": 400
+  },
+  "item_marks": {
+    "tiers": {"": "", "II": "Greater ", "III": "Perfect "},
+    "level_pattern": "\\(Level (\\d+)\\)$"
+  },
+  "match": {
+    "max_score": 60,
+    "min_margin": 5,
+    "empty_below": 60
+  }
+}

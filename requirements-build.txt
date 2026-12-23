@@ -1,0 +1,3 @@
+# 실행 파일을 만들 때만 쓰는 도구(개발 PC에만 설치, 실행 중에는 쓰지 않음). docs/distribution.md "실행 파일 만들기".
+# 실행 의존(requirements.txt)과 섞지 않는다. 빌드용 가상 환경에 설치한다.
+pyinstaller==6.22.3

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<!-- 바깥 자원을 부르지 않는다: 이 페이지가 쓰는 파일은 같은 폴더의 것뿐이고, 요청은 api.js의 http 구현이 같은 출처로만 보낸다 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>맵 런 통계</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-row">
+    <h1 class="brand"><a href="#/">맵 런 통계</a></h1>
+    <!-- 목적별 메뉴 넷. data-slot이 있는 자리는 window.TrackerViews에 등록된 화면이 있을 때 보인다(app.js 머리 참고) -->
+    <nav id="tabs" class="tabs" aria-label="메뉴">
+      <ul>
+        <li><a href="#/" data-view="home">요약</a></li>
+        <li><a href="#/records" data-view="records">기록</a></li>
+        <li data-slot="options" hidden><a href="#/options" data-view="options">옵션 비교</a></li>
+        <li><a href="#/todo" data-view="todo">정리할 것<span class="badge" role="img" hidden></span></a></li>
+      </ul>
+    </nav>
+    <div class="side">
+      <div id="basis" class="basis" role="status" aria-live="polite"></div>
+      <div class="league">
+        <label for="league" class="sr">리그</label>
+        <select id="league" disabled><option>불러오는 중</option></select>
+      </div>
+    </div>
+  </div>
+</header>
+<!-- 글자 모양이 없어 캡처 분석을 미뤘을 때의 한 줄 안내(app.js renderMarksNote) -->
+<p id="marks-note" class="notice warn marks-note" hidden></p>
+<main id="main" class="main" tabindex="-1">
+  <p class="muted">불러오는 중</p>
+</main>
+<footer id="foot" class="foot"></footer>
+<script src="mock-data.js"></script>
+<script src="api.js"></script>
+<script src="options-view.js"></script>
+<script src="unknown-view.js"></script>
+<script src="glyphs-view.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
