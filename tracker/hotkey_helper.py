@@ -287,6 +287,7 @@ class Link:
         self.on_lost = lambda why: None
         self.lost = None
         self.thread = None
+        self.gone = threading.Event()   # 도우미 프로세스가 끝났는지(파이프가 닫힌 것과 다르다)
 
     @classmethod
     def start(cls, root, log=print, launch=None, timeout=CONNECT_SECONDS, sid=None, require_elevated=True):
@@ -313,7 +314,7 @@ class Link:
             k.CloseHandle(up)
             k.CloseHandle(down)
             return None, _reason(err)
-        done = threading.Event()
+        done, gone = threading.Event(), threading.Event()
         state = {}
 
         def connect():
@@ -336,6 +337,7 @@ class Link:
             k.GetExitCodeProcess(process, ctypes.byref(code))
             state["exit"] = code.value
             k.CloseHandle(process)
+            gone.set()
             done.set()
         connector = threading.Thread(target=connect, name="helper-connect", daemon=True)
         connector.start()
@@ -363,6 +365,7 @@ class Link:
                 return None, f"관리자 권한 도우미가 연결 전에 끝났습니다(끝 코드 {code})"
             return None, "관리자 권한 도우미가 연결하지 않았습니다"
         link = cls(state["reader"], state["writer"])
+        link.gone = gone
         if hello.get("t") != "hello" or hello.get("token") != token or hello.get("sid") != sid:
             link.close()
             if hello.get("sid") not in (None, sid):

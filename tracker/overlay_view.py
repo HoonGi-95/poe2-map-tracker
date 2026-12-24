@@ -233,6 +233,8 @@ def capture_popup(event):
         lines.append("다시 들어갔다 온 판이라 앞 캡처에 더합니다.")
     if event.get("replaced"):
         lines.append("앞 캡처를 덮어썼습니다. [버리기]를 누르면 앞 캡처로 되돌립니다.")
+    if event.get("note"):
+        lines.append(event["note"])
     lines.append("답하지 않으면 저장됩니다.")
     return Popup("capture", title, lines,
                  [("저장", "keep_capture"), ("버리기", "discard_capture"), ("다시 보지 않기", "never_ask")], None, tone,
@@ -272,7 +274,7 @@ def quit_question(status):
 def quit_popup(question, seconds):
     """[끝내기]를 눌렀는데 잃는 것이 있을 때 한 번 묻는다."""
     return Popup("quit", "기록 중입니다. 끝낼까요?",
-                 [question, "열린 묶음은 그대로 남아, 다시 켜면 이어서 기록합니다."],
+                 [question, QUIT_KEEPS],
                  [("끝내기", "quit"), ("그대로 두기", "close")], seconds, "warn")
 
 
@@ -339,11 +341,68 @@ def update_popup(event, seconds):
     return Popup("menu", "아이템 데이터", [text], [], seconds * 2, "warn")
 
 
+def with_ro(version):
+    """'0.1.1로', '0.1.3으로'(마지막 숫자를 읽는 소리에 맞춘 토씨)."""
+    return version + ("으로" if version[-1:] in "036" else "로")
+
+
+def app_update_label(offer):
+    """새 버전이 있을 때의 트레이 메뉴와 펼친 창 단추의 글. offer: selfupdate.Updater.offer."""
+    return (f"새 버전 {with_ro(offer['version'])} 업데이트" if offer["can"] else
+            f"새 버전 {offer['version']} 내려받기 페이지 열기")
+
+
+def app_update_offer(offer, seconds):
+    """새 버전을 알리는 옆 창. 은신처에서 한 번. 누르지 않으면 아무 일도 하지 않는다."""
+    title = f"새 버전이 있습니다 · {offer['version']}"
+    if not offer["can"]:
+        return Popup("offer", title, [f"지금 {offer['current']}. 내려받기 페이지에서 받을 수 있습니다."],
+                     [("페이지 열기", "app_update"), ("나중에", "close")], seconds, "gold")
+    return Popup("offer", title, [f"지금 {offer['current']}. 누르면 {offer['size'] / 1e6:.0f} MB를 받아 바꾸고 다시 켭니다.",
+                                  "기록과 설정은 그대로입니다."],
+                 [("업데이트", "app_update"), ("나중에", "close")], seconds, "gold")
+
+
+QUIT_KEEPS = "열린 묶음은 그대로 남아, 다시 켜면 이어서 기록합니다."
+UPDATE_QUESTION = "업데이트하려면 프로그램을 껐다 켭니다. 계속할까요?"
+
+
+def app_update_popup(event, seconds):
+    """업데이트의 진행과 결과(selfupdate.Updater). text: 까닭이나 진행."""
+    state, text, version = event["state"], event.get("text") or "", event["version"]
+    page = [("릴리스 페이지 열기", "app_update"), ("닫기", "close")]
+    if state == "ask":
+        return Popup("menu", UPDATE_QUESTION, [text, QUIT_KEEPS], [("업데이트", "app_update"), ("그대로 두기", "close")],
+                     seconds * 2, "warn", text)
+    if state == "failed":
+        return Popup("menu", "업데이트하지 못했습니다", [text, "지금 버전을 그대로 씁니다. 릴리스 페이지에서 직접 받을 수 있습니다."],
+                     page, seconds * 3, "crit")
+    if state == "result_failed":
+        return Popup("menu", "업데이트하지 못했습니다", [text], [("확인", "close")], None, "crit")
+    if state == "result_done":
+        lines = [f"바로 앞 버전은 {event['old']} 폴더에 남겨 두었습니다."]
+        if event.get("older"):
+            lines.append("그보다 오래된 버전의 폴더는 지웁니다.")
+        return Popup("menu", f"{with_ro(version)} 바뀌었습니다", lines, [("확인", "close")], None, "good")
+    title, line = {
+        "started": ("새 버전 받는 중", "받는 동안 하던 일을 계속해도 됩니다."),
+        "progress": ("새 버전 받는 중", text),
+        "busy": ("새 버전", "이미 업데이트하는 중입니다."),
+        "refused": ("새 버전", text),
+        "waiting": ("새 버전을 받아 두었습니다", f"{text} 준비되면 [업데이트]를 다시 누르세요."),
+        "restarting": ("다시 켜는 중", "받은 파일을 확인했습니다. 프로그램을 끄고 새 버전으로 다시 켭니다. 관리자 권한을 한 번 더 "
+                                  "물을 수 있습니다."),
+    }[state]
+    return Popup("menu", title, [line], [], seconds * (1 if state in ("busy", "refused") else 2), "gold")
+
+
 def menu_popup(event, seconds):
     """[통계]·[설정]의 진행(started, busy), 끝(done), 실패(failed), 거절(refused). update는 update_popup."""
     name, state = event["name"], event["state"]
     if name == "update":
         return update_popup(event, seconds)
+    if name == "app_update":
+        return app_update_popup(event, seconds)
     title = TITLES[name]
     if state in ("failed", "refused"):
         lines = [event["text"]] + ([f"자세한 내용: {event['log']}"] if event.get("log") else [])

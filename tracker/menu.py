@@ -154,6 +154,9 @@ def settings_diff(cfg, fresh):
     if send != cfg.get("register_sends_copy", True):
         notes.append("등록 키가 게임에 Ctrl+C를 대신 보내게 했습니다(바로 적용)." if send else
                      "등록 키가 게임에 Ctrl+C를 보내지 않게 했습니다(바로 적용). 아이템에 Ctrl+C를 누른 뒤 등록 키를 누르세요.")
+    check = fresh.get("update_check", True)
+    if check != cfg.get("update_check", True):
+        notes.append(f"켤 때 새 버전 확인: {'켬' if check else '끔'}(다음에 켤 때부터).")
     return grid, " ".join(notes) or "바뀐 설정이 없습니다.", later
 
 

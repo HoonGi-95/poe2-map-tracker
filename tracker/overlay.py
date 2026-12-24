@@ -287,6 +287,9 @@ class Overlay:
         self.popup_model = None
         self.capture_question = None    # 답을 기다리는 "저장할까요?"(다른 옆 창이 덮어도 그 창이 닫히면 다시 보인다)
         self.master_question = None     # "대가를 골라 주세요"(위와 같다. 고르거나 맵에 들어가면 닫힌다)
+        self.update_offer = None        # 새 버전이 있을 때만(set_update). 은신처에서만 보인다
+        self.update_offered = False
+        self.update_failed = None       # 맵 안에서 온 업데이트 실패. 은신처로 돌아오면 한 번 띄운다
         self.popup_job = None
         self.collapse_job = None
         self.warnings = []
@@ -449,7 +452,9 @@ class Overlay:
         self.warn_full.grid(row=8, column=0, columnspan=2, sticky="ew")
         self.warn_label = label(p, FONT, "crit")
         self.warn_label.grid(row=9, column=0, sticky="ew")
-        for w in (self.now, self.guide_btn, self.actions_row):
+        self.update_btn = _button(p, "", lambda: self.commands["app_update"](None), tone="gold2")
+        self.update_btn.grid(row=10, column=0, sticky="ew", pady=(self._px(4), 0))
+        for w in (self.now, self.guide_btn, self.actions_row, self.update_btn):
             _show(w, False)             # 상태를 알기 전
         self._refresh_panel()
 
@@ -571,6 +576,7 @@ class Overlay:
     def set_front(self, front):
         """게임이 맨 앞인지(hotkeys의 알림). 아니면 숨는다."""
         self.front = bool(front)
+        self._offer_update()
         self._apply_visibility()
 
     def hide_for_capture(self, done):
@@ -664,6 +670,9 @@ class Overlay:
             question, self.master_question = self.master_question, None
             if self.popup_model is question:
                 self.hide_popup()
+        if not view.at_home(status) and self.popup_model is not None and self.popup_model.kind == "offer":
+            self.hide_popup()
+        self._offer_update()
         self.reminder.update(status)
         for text in self.reminders.update(status):
             self.notice(text, "remind")
@@ -722,8 +731,9 @@ class Overlay:
             self.capture_question = view.capture_popup(ev) if ev["ask"] else None
             if self.capture_question:
                 self.show_popup(self.capture_question)
-            elif not ev["occupied"]:
-                self.show_popup(view.message_popup(view.EMPTY_CAPTURE, self._popup_seconds(), "warn"))
+            elif not ev["occupied"] or ev.get("note"):
+                lines = [None if ev["occupied"] else view.EMPTY_CAPTURE, ev.get("note")]
+                self.show_popup(view.message_popup("\n".join(filter(None, lines)), self._popup_seconds(), "warn"))
         elif kind == "fail":
             self.reminder.click_done()
             self.show_popup(view.message_popup(ev["text"], self._popup_seconds(), "crit"))
@@ -736,8 +746,39 @@ class Overlay:
             self.show_popup(view.ended_popup(ev, self._popup_seconds()))
         elif kind == "cancelled":
             self.show_popup(view.message_popup("등록을 되돌렸습니다.", 2, "gold"))
+        elif kind == "menu" and ev["name"] == "app_update":
+            self._app_update_event(ev)
         elif kind == "menu":
             self._show_aside(view.menu_popup(ev, self._popup_seconds()))
+
+    def set_update(self, offer):
+        """새 버전(selfupdate.Updater.offer): 은신처에서 옆 창으로 한 번 알리고, 펼친 창에 단추를 둔다."""
+        self.update_offer = offer
+        self._refresh_panel()
+        self._place()
+        self._offer_update()
+
+    def _offer_update(self):
+        if self.update_failed and self.front and self.popup_model is None and view.at_home(self.status):
+            model, self.update_failed = self.update_failed, None
+            self.show_popup(model)
+        if (self.update_offer and not self.update_offered and self.front and self.popup_model is None
+                and view.at_home(self.status)):
+            self.update_offered = True
+            self.show_popup(view.app_update_offer(self.update_offer, self._popup_seconds() * 2))
+
+    def _app_update_event(self, ev):
+        """업데이트의 진행. 맵 안에서는 띄우지 않고, 진행은 다른 것을 묻는 창을 덮지 않는다."""
+        model = view.menu_popup(ev, self._popup_seconds())
+        if ev["state"] in ("progress", "waiting", "failed") and self.status is not None and self.status["in_map"]:
+            if ev["state"] == "failed":
+                self.update_failed = model
+            if ev["state"] == "waiting":
+                self.update_offered = False     # 은신처로 돌아오면 다시 알린다
+            return
+        if ev["state"] == "progress" and self.popup_model is not None and self.popup_model.kind != "menu":
+            return
+        self._show_aside(model)
 
     def set_menu(self, name, running):
         """[통계]·[설정]이 띄운 것이 도는 동안 단추 글을 바꾸고 누를 수 없게 한다."""
@@ -750,6 +791,9 @@ class Overlay:
         self.more_btn.configure(text="더 보기 ▴" if self.show_more else "더 보기 ▾")
         self.keys_btn.configure(text="단축키 ▴" if self.show_keys else "단축키 ▾")
         _show(self.more_box, self.show_more)
+        if self.update_offer:
+            self.update_btn.configure(text=view.app_update_label(self.update_offer))
+        _show(self.update_btn, self.update_offer and view.at_home(self.status))
         failures = []
         if self.status is not None:
             failures = view.key_failure_items(self.status, self.key_failures)
@@ -917,6 +961,8 @@ class Overlay:
             self.commands["no"]()
         elif action == "never":
             self.save({"overlay": {"help_seen": True}})
+        elif action == "app_update":
+            self.commands["app_update"](model.payload)
         elif action == "quit":
             self.commands["quit"]()
 

@@ -40,6 +40,10 @@ REMINDERS = (("capture_banner", "화면 위쪽 알림 띠", "은신처에서, �
              ("capture_confirm", "캡처한 뒤 \"저장할까요?\" 묻기", "끄면 바로 저장합니다"))
 SEND_COPY = "등록 키(F4)가 Ctrl+C를 대신 누르기"
 SEND_COPY_NOTE = "끄면 게임에 입력을 보내지 않습니다. 아이템에 직접\nCtrl+C를 누른 뒤 등록 키를 누르세요."
+UPDATE_CHECK = "켤 때 새 버전이 있는지 확인"
+UPDATE_CHECK_NOTE = "GitHub에 한 번 물어봅니다. 누르기 전에는 받지 않습니다."
+UPDATE_FOUND = "새 버전이 있습니다 · {version}"
+UPDATE_HOW = "은신처의 펼친 창이나 트레이 아이콘 메뉴에서 업데이트합니다."
 GLYPHS_OPENING = "통계 화면의 [글자 모양]을 여는 중…"
 GLYPHS_FAILED = "통계 화면을 열지 못했습니다. 오버레이의 [통계]를 누른 뒤 [정리할 것]의 글자 모양 익히기로 가세요."
 
@@ -79,8 +83,8 @@ class Card:
 
 
 class SetupWindow:
-    def __init__(self, root, data_dir, cfg, fetch_leagues, recording=None, glyphs=None):
-        """data_dir: 데이터 폴더(None이면 paths.data_dir()). recording() -> 이 리그의 열린 묶음 id 또는 None.
+    def __init__(self, root, data_dir, cfg, fetch_leagues, recording=None, glyphs=None, new_version=None):
+        """new_version: watch가 찾은 새 버전의 번호 또는 None. data_dir: 데이터 폴더(None이면 paths.data_dir()). recording() -> 이 리그의 열린 묶음 id 또는 None.
         glyphs: (상태 글, 화면 열기) 글자 모양 줄. 상태 글은 창을 열 때 한 번 정한 것, 화면 열기()는 단추를 누를 때
         따로 스레드에서 부르고 열었으면 True(편집 서버를 띄우고 브라우저로 [글자 모양]을 연다). None이면 줄을 두지 않는다."""
         self.root, self.cfg, self.fetch_leagues = root, cfg, fetch_leagues
@@ -115,6 +119,7 @@ class SetupWindow:
         self._build_glyphs(self.side if self.first_time else left)
         self._build_reminders(self.side)
         self._build_keys(self.side)
+        self._build_update(self.side, new_version)
 
         # 알림: 할 일이 있을 때만 단추 위에 보인다
         self.message = theme.label(body, tone="text", font=theme.BODY, padx=p(12), pady=p(7))
@@ -203,6 +208,13 @@ class SetupWindow:
         self.option(card, 3, SEND_COPY, SEND_COPY_NOTE, self.send_copy)
         theme.label(card.body, KEYS_NOTE, theme.SMALL, "text2").grid(row=5, column=0, columnspan=2, sticky="w",
                                                                     pady=(px(parent, 8), 0))
+
+    def _build_update(self, parent, new_version):
+        card = Card(parent, "업데이트", SIDE)
+        if new_version:
+            card.show(UPDATE_FOUND.format(version=new_version), "text", UPDATE_HOW)
+        self.update_check = tk.BooleanVar(self.root, value=bool(self.cfg.get("update_check", True)))
+        self.option(card, 3, UPDATE_CHECK, UPDATE_CHECK_NOTE, self.update_check)
 
     def card(self, parent, title, number):
         return Card(parent, title, WIDTH, number if self.first_time else None)
@@ -363,6 +375,8 @@ class SetupWindow:
             changes["inventory_grid"] = dict(self.grid_values)
         if self.send_copy.get() != bool(self.cfg.get("register_sends_copy", True)):
             changes["register_sends_copy"] = self.send_copy.get()
+        if self.update_check.get() != bool(self.cfg.get("update_check", True)):
+            changes["update_check"] = self.update_check.get()
         return changes
 
     def save(self):
@@ -385,13 +399,13 @@ class SetupWindow:
         self.root.destroy()
 
 
-def open_setup(data_dir, cfg, fetch_leagues, recording=None, glyphs=None):
+def open_setup(data_dir, cfg, fetch_leagues, recording=None, glyphs=None, new_version=None):
     """설정 창을 띄운다. 저장하면 바뀐 값들, 취소하면 None."""
     from .capture import use_physical_pixels
     use_physical_pixels()       # 화면 배율이 100%가 아니어도 글자가 흐리지 않게(화면은 읽지 않는다)
     root = tk.Tk()
     root.withdraw()
-    window = SetupWindow(root, data_dir, cfg, fetch_leagues, recording, glyphs)
+    window = SetupWindow(root, data_dir, cfg, fetch_leagues, recording, glyphs, new_version)
     root.update_idletasks()
     x = (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2
     y = (root.winfo_screenheight() - root.winfo_reqheight()) // 3

@@ -126,6 +126,7 @@ class Actions:
         self.since = since
         self.toggle_key = toggle_key
         self.in_map = in_map
+        self.away = lambda: None        # 마지막 판이 끝난 뒤 들어간 판이 아닌 지역의 이름(로그를 읽는 쪽이 안다). 없으면 None
         self.at_home = lambda: None     # 지금 은신처인지(로그를 읽는 쪽이 안다). 모르면 None
         self.listeners = []     # 기록 상태가 바뀌면 listener(status())를 부른다(단축키 켜고 끄기, 나중의 오버레이)
         self.confirm = confirm or Confirm()
@@ -340,12 +341,13 @@ class Actions:
         self.on_event({"type": "fail", "text": message})
         return FAIL
 
-    def _guide(self, message):
-        """하지 않은 까닭을 안내한다(사용자가 잘못한 것이 아님). 소리와 돌려주는 값은 실패와 같고 오버레이의 제목과 색만 다르다."""
+    def _guide(self, message, kind=FAIL):
+        """하지 않은 까닭을 안내한다(사용자가 잘못한 것이 아님). kind: 소리와 돌려주는 값. 보통은 실패와 같고 오버레이의 제목과
+        색만 다르다."""
         self.log(f"[안내] {message}")
-        self.sound(FAIL)
+        self.sound(kind)
         self.on_event({"type": "guide", "text": message})
-        return FAIL
+        return kind
 
     def area_notice(self, text, ids):
         """판으로 세지 않는 지역에 들어갔다(로그). 지역 ID는 콘솔과 watch.log에 남겨 나중에 접두사를 더할 근거로 쓴다."""
@@ -380,18 +382,24 @@ class Actions:
             return None
 
     def capture(self, icon=False):
-        """화면을 한 번 복사해 저장한다. icon: 아이콘 오른쪽 클릭으로 불렀다. ask_capture면 저장한 뒤 오버레이가 묻는다."""
+        """화면을 한 번 복사해 저장한다. icon: 아이콘 오른쪽 클릭으로 불렀다. ask_capture면 저장한 뒤 오버레이가 묻는다.
+        같은 귀환의 앞 캡처를 덮어쓰지 않는 때가 둘 있다: 판으로 세지 않는 지역에 다녀온 뒤(다른 곳의 전리품일 수 있어 화면도
+        읽지 않는다), 아이템이 보이던 앞 캡처가 있는데 새 화면에는 하나도 보이지 않을 때(인벤토리를 닫은 채 누름)."""
         if self._off():
             return FAIL
         try:
             run_id, run_ended_at, replace = self.store.capture_target(self.since)
         except NoTarget as err:
             return self._guide(str(err))
+        away = self.away()
+        if away and replace:
+            return self._guide(f"판으로 세지 않는 지역({away})에 다녀온 뒤라 앞 판의 캡처를 바꾸지 않았습니다. 다음 판부터 캡처하세요.")
         problem = self.grid_problem()
         if problem:                 # 엉뚱한 자리를 찍어 보상으로 남기지 않게, 화면을 읽기 전에 알린다
             return self._guide(problem)
         self._drop_question()       # 캡처의 옆 창이 묻던 창을 덮는다. 안 보이는 질문에 답이 되지 않게
-        if icon and replace and self.store.capture_snapshot(replace[0])["captures"][0]["occupied"]:
+        seen = replace and self.store.capture_snapshot(replace[0])["captures"][0]["occupied"]    # 앞 캡처의 아이템 칸 수
+        if icon and seen:
             return self._guide(f"이미 캡처했습니다. 다시 찍으려면 {self.capture_key}를 누르세요.")
         taken_at = self.clock()
         try:
@@ -399,6 +407,10 @@ class Actions:
                 rows, grid = self.grab(self.grid)   # 화면 복사: 이 키 입력에 한 번
         except Exception as err:
             return self._fail(f"화면을 복사하지 못했습니다: {err}")
+        occupied = count_occupied(rows, grid, self.empty_below)
+        if seen and not occupied:
+            return self._guide("아이템이 보이지 않아 앞 캡처를 그대로 두었습니다. 다시 찍으려면 인벤토리를 연 채로 "
+                               f"{self.capture_key}를 누르세요.", EMPTY)
         if replace:
             image = replace[1]
         else:
@@ -410,7 +422,6 @@ class Actions:
             write_atomic(path, encode_png(len(rows[0]) // 4, len(rows), rows))
         except OSError as err:
             return self._fail(f"캡처 이미지를 저장하지 못했습니다: {err}")
-        occupied = count_occupied(rows, grid, self.empty_below)
         cid = self.store.save_capture(run_id, run_ended_at, replace and replace[0], taken_at, image,
                                       grid_dict(grid), occupied)
         ask = self.ask_capture
@@ -425,9 +436,13 @@ class Actions:
         found = (f"아이템이 있어 보이는 칸 약 {occupied}개." if occupied else
                  "아이템이 있는 칸이 보이지 않습니다. 인벤토리를 열고 다시 캡처하세요(이 캡처를 덮어씁니다).")
         self.log(f"[캡처] #{cid} {what}: {found}" + (" 저장할지 묻는 중(답이 없으면 저장)." if ask else ""))
+        note = (f"판으로 세지 않는 지역({away})에 다녀온 뒤의 캡처입니다. 그곳에서 얻은 것도 이 판의 보상에 들어갈 수 있습니다."
+                if away else None)
+        if note:
+            self.log(f"[캡처] {note}")
         self.sound(OK if occupied else EMPTY)
         self.on_event({"type": "captured", "id": cid, "occupied": occupied, "added": added and not replace,
-                       "replaced": previous is not None, "ask": ask, "key": self.capture_key})
+                       "replaced": previous is not None, "ask": ask, "key": self.capture_key, "note": note})
         self._changed()
         return OK if occupied else EMPTY
 

@@ -10,7 +10,12 @@ import shutil
 import tempfile
 import unittest
 
+from tracker import __main__ as main
 from tracker import paths
+
+# watch를 켜는 시험이 GitHub에 새 버전을 묻지 않게 한다(확인 자체의 시험은 test_update.py가 가짜 서버로)
+main._real_update_check = main.start_update_check
+main.start_update_check = lambda cfg, found: None
 
 if not paths.overridden():
     _TMP = tempfile.mkdtemp(prefix="poe2-tracker-test-data-")

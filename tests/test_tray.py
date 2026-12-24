@@ -221,7 +221,8 @@ class WithoutOverlay(unittest.TestCase):
         shell, loop, actions = FakeShell(), FakeLoop(), mock.Mock(listeners=[])
         with mock.patch.dict(os.environ, {"POE2_TRACKER_DATA": folder}), mock.patch.object(tray, "_shell32", lambda: shell), \
                 mock.patch.object(main, "start_hotkeys", lambda *a, **k: (loop, actions)), mock.patch("builtins.print"), \
-                mock.patch.object(main.LogFollower, "run", side_effect=RuntimeError("시험")):
+                mock.patch.object(main.LogFollower, "run", side_effect=RuntimeError("시험")), \
+                mock.patch.object(main, "start_update_check"):
             os.makedirs(paths.data_dir(), exist_ok=True)
             with self.assertRaises(RuntimeError):
                 main._watch(settings.load(main.ROOT), False, None, False, mock.Mock())
@@ -254,7 +255,7 @@ class WithoutOverlay(unittest.TestCase):
         with mock.patch.dict(os.environ, {"POE2_TRACKER_DATA": folder}), mock.patch.object(tray, "Tray", Icon), \
                 mock.patch.object(main, "start_hotkeys", lambda *a, **k: (FakeLoop(), mock.Mock(listeners=[]))), \
                 mock.patch("tracker.menu.Launcher.start", launch), mock.patch.object(main.LogFollower, "run", follow), \
-                mock.patch("builtins.print"):
+                mock.patch("builtins.print"), mock.patch.object(main, "start_update_check"):
             os.makedirs(paths.data_dir(), exist_ok=True)
             main._watch(settings.load(main.ROOT), False, None, False, mock.Mock())
         self.assertEqual(seen, ["started", "refused", "refused", "started", "started"])     # 판 없이 들어간 곳은 맵 밖

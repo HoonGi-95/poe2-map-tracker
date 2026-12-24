@@ -16,6 +16,8 @@ from .png import read_png
 from .report import excluded_text, kind_names
 from .store import ICON_KINDS, excluded_kinds
 
+RETAKEN = "[분석] 캡처 #{cid}은(는) 그 사이 다시 찍거나 버려서 건너뜁니다. 다시 찍은 것은 다음에 통계를 열 때 분석합니다."
+
 
 def grid_from(g):
     return LocalGrid(g["x"], g["y"], g["pitch"], g["cols"], g["rows"], g.get("left", 0), g.get("top", 0))
@@ -27,10 +29,16 @@ def analyze(store, captures, image_dir, load_recognizer, now, log=print):
     recognizers = {}
     done = unknown = 0
     for n, (cid, image, g) in enumerate(captures, 1):
-        path = os.path.join(image_dir, image)
+        # 분석하는 동안에도 watch가 같은 캡처를 다시 찍을 수 있다. watch는 파일을 먼저 바꾸고 DB를 고치므로, taken_at을
+        # 파일보다 먼저 읽어 두면 옛 그림의 결과도 새 그림의 결과도 틀린 채 남지 않는다: 저장할 때 taken_at이 다르면 쓰지
+        # 않고, 아직 같으면 뒤따르는 save_capture가 지운다
+        source = store.capture_source(cid)
+        if source is None or source[1:] != (image, g):      # 버렸거나, 다른 칸으로 다시 찍음
+            log(RETAKEN.format(cid=cid))
+            continue
         try:
-            _, _, rows = read_png(path)
-        except OSError as err:
+            _, _, rows = read_png(os.path.join(image_dir, image))
+        except Exception as err:    # 없거나 깨진 파일(read_png는 여러 오류를 낸다). 분석하지 않은 채로 둔다
             log(f"[분석] 캡처 #{cid}의 이미지를 읽지 못해 건너뜁니다: {err}")
             continue
         grid = grid_from(g)
@@ -41,7 +49,10 @@ def analyze(store, captures, image_dir, load_recognizer, now, log=print):
         cells = to_records(read, rec.names, rec.excluded)
         # 뺄 아이콘이 아직 없으면 그 종류는 가려 보지 않은 것으로 남고(judged), 받은 뒤 recheck가 모름 칸을 다시 본다
         out = excluded_cells(read)
-        missed = store.save_rewards(cid, cells, now, out if out or rec.excluded else None, rec.judged)
+        missed = store.save_rewards(cid, cells, now, out if out or rec.excluded else None, rec.judged, source[0])
+        if missed is None:
+            log(RETAKEN.format(cid=cid))
+            continue
         unknown += missed
         done += 1
         log(f"[분석] {n}/{len(captures)} 캡처 #{cid}: 아이템 {len(cells) - missed}칸, 모름 {missed}칸"

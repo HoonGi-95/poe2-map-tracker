@@ -165,6 +165,7 @@ class HotkeyLoop:
         self._hook = None
         self._hook_proc = None
         self.remote = None          # 관리자 권한 단축키 도우미(hotkey_helper.Link). 없으면 이 프로세스에서 등록
+        self.helper = None          # 띄운 도우미. 놓은 뒤에도 끝났는지 보려고 둔다(helper_gone)
         self.on_remote_lost = None  # 도우미가 끝나 이 프로세스로 돌아왔을 때 알릴 곳(글 하나)
         self._lost_why = None
         self.copy_on = False        # 설정 register_sends_copy: 등록 키가 게임에 Ctrl+C를 보낼지
@@ -174,7 +175,7 @@ class HotkeyLoop:
 
     def attach(self, link, on_lost=None):
         """도우미에 등록을 맡긴다. start() 전에 부른다."""
-        self.remote = link
+        self.remote = self.helper = link
         self.on_remote_lost = on_lost
 
         def key(n):
@@ -246,6 +247,10 @@ class HotkeyLoop:
             ctypes.windll.user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
         if self.thread:
             self.thread.join(5)
+
+    def helper_gone(self, seconds):
+        """stop() 뒤에 도우미 프로세스가 끝나기를 기다린다. 띄운 적이 없거나 끝났으면 True."""
+        return self.helper is None or self.helper.gone.wait(seconds)
 
     def call(self, fn, name="단추"):
         """fn을 단축키 스레드에서 한 번 실행한다(기다리지 않음). 스레드가 없으면 False."""

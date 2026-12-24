@@ -15,7 +15,7 @@ from ctypes import wintypes
 from . import overlay_view as view
 
 NAME = "poe2-tracker"
-STATS, QUIT = 1, 2
+STATS, QUIT, UPDATE = 1, 2, 3
 MENU = ((STATS, "통계 열기"), (QUIT, "끝내기"))
 
 WM_DESTROY, WM_CLOSE, WM_NULL, WM_CANCELMODE, WM_CONTEXTMENU = 0x0002, 0x0010, 0x0000, 0x001F, 0x007B
@@ -101,6 +101,14 @@ def quit_text(status):
     return "\n\n".join([p.title] + p.lines)
 
 
+def update_text(status):
+    """업데이트로 끄면 잃는 것이 있을 때 물을 글과 그 까닭. 맵 안이면 묻지 않는다(부르는 쪽이 거절한다)."""
+    question = view.quit_question(status)
+    if not question or status.get("in_map"):
+        return None, None
+    return "\n\n".join([view.UPDATE_QUESTION, question, view.QUIT_KEEPS]), question
+
+
 def draw(size):
     """아이콘 그림: 금색 테두리의 어두운 마름모와 가운데 금색 마름모(사용자 결정 2026-12-23. 통계 화면의 표지와
     같은 모양이고, 코드로 그린 것이라 게임 그림이 아님). 위에서 아래로 BGRA."""
@@ -139,6 +147,8 @@ class Tray:
         self.last = None            # 마지막으로 들은 기록 상태(지금 상태를 읽지 못할 때만 쓴다)
         self.told = []              # 띄울 알림 (제목, 글, 경고인지)
         self.asked = False          # 통계를 트레이에서 눌렀는지(오버레이에서 누른 것은 알리지 않는다)
+        self.update = self.on_update = None     # 새 버전이 있을 때만(set_update)
+        self.update_asked = False   # 업데이트를 트레이에서 눌렀는지
         self.busy = False           # 메뉴나 확인 창이 떠 있음
         self.added = False
         self.closing = False
@@ -170,6 +180,11 @@ class Tray:
 
     def event(self, ev):
         """통계의 진행·끝·실패·거절(overlay_view.menu_popup이 받는 모양). 트레이에서 누른 통계만 알린다."""
+        if ev.get("name") == "app_update":
+            if self.update_asked and ev["state"] != "progress":     # 진행은 알림으로 되풀이하지 않는다
+                self.told.append(balloon(ev))
+                self._post(WM_TELL)
+            return
         if not self.asked or ev.get("type") != "menu" or ev.get("name") != "stats":
             return
         if ev["state"] != "started":
@@ -177,6 +192,10 @@ class Tray:
         if ev["state"] != "done":       # 끝나면 브라우저가 열린다
             self.told.append(balloon(ev))
             self._post(WM_TELL)
+
+    def set_update(self, offer, on_update):
+        """메뉴에 새 버전 한 줄을 둔다. on_update(받아들인 글 또는 None): 그 줄을 고르면 트레이 스레드에서 부른다."""
+        self.update, self.on_update = offer, on_update
 
     def stop(self):
         """아이콘을 지우고 스레드를 끝낸다. 여러 번 불러도 된다."""
@@ -297,7 +316,8 @@ class Tray:
         self.busy = True
         try:
             menu = self.u.CreatePopupMenu()
-            for item, text in MENU:
+            offer = self.update
+            for item, text in (((UPDATE, view.app_update_label(offer)),) if offer else ()) + MENU:
                 self.u.AppendMenuW(menu, 0, item, text)
             self.u.SetForegroundWindow(self.hwnd)       # 이래야 다른 곳을 누르면 메뉴가 닫힌다
             chosen = self.u.TrackPopupMenu(menu, 0x0100 | 0x0080 | 0x0002, x, y, 0, self.hwnd, None)  # 고른 것을 돌려받음
@@ -312,6 +332,11 @@ class Tray:
         if item == STATS:
             self.asked = True
             self.on_stats()
+        elif item == UPDATE:
+            text, question = update_text(self.status() or self.last) if self.update["can"] else (None, None)
+            if text is None or self.ask(text):
+                self.update_asked = True
+                self.on_update(question)
         elif item == QUIT:
             text = quit_text(self.status() or self.last)
             if text is None or self.ask(text):
@@ -365,4 +390,5 @@ def stats_opener(root, log_dir, in_map, tell):
             report("started" if launcher.start("stats", ("stats",)) else "busy")
         except OSError as err:
             report("failed", text=f"띄우지 못했습니다: {err}")
+    open_stats.running = lambda: launcher.running("stats")
     return open_stats

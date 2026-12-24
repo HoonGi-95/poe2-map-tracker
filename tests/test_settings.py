@@ -283,6 +283,14 @@ class SetupWindowLogFile(unittest.TestCase):
         w.send_copy.set(True)
         self.assertIs(w.changes()["register_sends_copy"], True)
 
+    def test_update_check_can_be_turned_off(self):
+        cfg = {**self.cfg, "log_path": self.real, "log_path_candidates": [self.real]}
+        w = self.window(cfg)
+        self.assertNotIn("update_check", w.changes())       # 기본은 켬
+        w.update_check.set(False)
+        w.save()
+        self.assertIs(w.saved["update_check"], False)
+
     def test_league_and_log_file_cannot_change_while_recording(self):
         open_batch = [7]
         w = self.window({**self.cfg, "log_path": self.real, "log_path_candidates": [self.real]}, recording=lambda: open_batch[0])

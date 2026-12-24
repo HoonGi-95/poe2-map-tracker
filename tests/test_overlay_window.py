@@ -55,7 +55,7 @@ class Base(unittest.TestCase):
         vx, vy, vw, vh = screen_bounds()
         commands = {name: self.recorder(name) for name in
                     ("toggle", "capture", "register", "cancel", "yes", "no", "suspend", "stats", "settings", "quit",
-                     "master", "capture_icon", "ask_capture", "keep_capture", "discard_capture")}
+                     "master", "app_update", "capture_icon", "ask_capture", "keep_capture", "discard_capture")}
         record_suspend = commands["suspend"]
 
         def suspend(on):
@@ -1016,6 +1016,74 @@ class MenuButtons(Base):
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows 전용")
+class UpdateOffer(Base):
+    """새 버전 알림: 은신처에서만 보이고, 누르기 전에는 아무 일도 하지 않는다."""
+    OFFER = {"version": "0.2.0", "current": "0.1.1", "can": True, "size": 16000000}
+
+    def buttons(self):
+        return {w["text"]: w for w in self.ov.popup_body.winfo_children()[-1].winfo_children()}
+
+    def shown(self):
+        self.root.update()
+        return self.ov.popup_model is not None and self.ov.popup_model.kind == "offer", bool(self.ov.update_btn.winfo_manager())
+
+    def test_only_in_the_hideout_and_offered_once(self):
+        self.ov.set_front(True)
+        in_map = status(in_map=True, at_home=False)
+        self.ov.set_status(in_map)
+        self.ov.set_update(self.OFFER)
+        self.ov.expand()
+        self.assertEqual(self.shown(), (False, False))
+        self.ov.set_status(status())
+        self.assertEqual(self.shown(), (True, True))
+        self.ov.set_status(in_map)
+        self.assertEqual(self.shown(), (False, False))
+        self.ov.set_status(status())
+        self.assertEqual(self.shown(), (False, True))       # 옆 창은 한 번, 단추는 남는다
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.ov.update_btn["text"], "새 버전 0.2.0으로 업데이트")
+        self.ov.update_btn.invoke()
+        self.assertEqual(self.calls, [("app_update", None)])
+
+    def test_buttons_and_question(self):
+        self.ov.set_front(True)
+        self.ov.set_status(status())
+        self.ov.set_update(self.OFFER)
+        self.buttons()["나중에"].invoke()
+        self.assertEqual(self.calls, [])
+        ev = {"type": "menu", "name": "app_update", "state": "ask", "version": "0.2.0", "text": "까닭"}
+        self.ov.event(ev)
+        self.buttons()["업데이트"].invoke()
+        self.assertEqual(self.calls, [("app_update", "까닭")])
+
+    def test_progress_is_not_shown_in_a_map(self):
+        self.ov.set_front(True)
+        self.ov.set_status(status(in_map=True, at_home=False))
+        for state in ("progress", "waiting"):
+            self.ov.event({"type": "menu", "name": "app_update", "state": state, "version": "0.2.0", "text": "1"})
+            self.assertIsNone(self.ov.popup_model)
+
+    def test_failure_in_a_map_is_told_once_back_in_the_hideout(self):
+        in_map = status(in_map=True, at_home=False)
+        self.ov.set_front(True)
+        self.ov.set_status(in_map)
+        ev = {"type": "menu", "name": "app_update", "state": "failed", "version": "0.2.0", "text": "까닭"}
+        self.ov.event(ev)
+        self.assertIsNone(self.ov.popup_model)
+        self.ov.set_front(False)
+        self.ov.set_status(status())
+        self.assertIsNone(self.ov.popup_model)              # 게임이 앞이 아니면 기다린다
+        self.ov.set_front(True)
+        self.assertIn("까닭", " ".join(self.ov.popup_model.lines))
+        self.ov.hide_popup()
+        self.ov.set_status(in_map)
+        self.ov.set_status(status())
+        self.assertIsNone(self.ov.popup_model)              # 한 번만
+        self.ov.set_status(in_map)
+        self.ov.event(dict(ev, state="refused"))            # 맵 안에서 직접 누른 답은 그 자리에서 보인다
+        self.assertIsNotNone(self.ov.popup_model)
+
+
 class QuitButton(Base):
     """[끝내기]: 잃는 것이 없으면 바로 quit을 부르고, 있으면 옆 창으로 한 번 묻는다."""
 

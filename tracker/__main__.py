@@ -72,17 +72,21 @@ def follow(path, pos, chunk_size=READ_CHUNK):
     """pos부터 로그에 추가되는 줄을 (줄 목록, 그 줄들까지 읽은 위치)로 계속 내보낸다.
 
     밀린 분량이 많아도 chunk_size씩 끊어 읽어, 로그 전체를 메모리에 올리지 않는다.
-    파일이 새로 만들어지면 처음부터 다시 읽는다.
+    파일이 새로 만들어지면 처음부터 다시 읽는다. 전보다 작아졌거나 파일 번호(st_ino)가 바뀐 것으로 안다. 만든 시각은 쓰지
+    않는다: Windows는 지우고 바로 같은 이름으로 만든 파일에 옛 파일의 만든 시각을 물려준다(docs/run-tracking.md).
     """
-    buf = b""
+    buf, known = b"", 0
     while True:
         try:
-            size = os.path.getsize(path)
+            info = os.stat(path)
         except OSError:
             time.sleep(1)
             continue
-        if size < pos:
+        size = info.st_size
+        # 파일 번호를 얻지 못하면 0이다. 그때는 크기로만 안다
+        if size < pos or (known and info.st_ino and info.st_ino != known):
             pos, buf = 0, b""
+        known = info.st_ino or known
         if size > pos:
             with open(path, "rb") as f:
                 f.seek(pos)
@@ -247,10 +251,12 @@ class LogFollower:
         self.since = datetime.now().replace(microsecond=0)  # 켠 시각. 이 뒤에 시작한 판에만 지금 대가를 적는다
         self.homes = tuple(cfg["home_area_prefixes"])
         self.at_home = None         # 마지막 지역이 은신처인지. 모르면 None(위쪽 띠를 숨긴다)
-        self.towns = tuple(cfg.get("town_area_suffixes", ()))
+        self.towns = tuple(s.lower() for s in cfg.get("town_area_suffixes", ()))
         self.campaign = tuple(cfg.get("campaign_area_prefixes", ()))
         self.on_uncounted = None    # 등록한 경로석이 기다리는데 판으로 세지 않는 지역에 들어갔을 때 부를 것(글). 읽는 스레드에서
         self.uncounted = set()      # 이미 알린 지역 ID
+        self.began_in_map = False   # 켤 때 로그의 마지막 지역이 경로석 맵이었는지(업데이트를 거절하는 데만 쓴다)
+        self.away = None            # 마지막 판이 끝난 뒤(판이 없어도) 들어간 판이 아닌 지역의 이름. 판이 시작되거나 이어지면 None
         self.on_out = None          # 맵 밖 지역에 들어갈 때 부를 것(읽는 스레드에서). 기다리는 일이 있을 때만 둔다
 
     def feed_lines(self, lines, live=True):
@@ -268,16 +274,29 @@ class LogFollower:
                     self.in_waystone_map = is_map or self.inside_run(event.area)
                     self.at_home = event.area.startswith(self.homes)
                     self.names.enter(event.area if is_map else None)
+                    self.note_away(event.area, live)
                     if live:
                         self.check_uncounted(event)
                         self.area_known = True
                         if not self.in_waystone_map and self.on_out:
                             self.on_out()
 
+    def is_town(self, area):
+        """마을인지(설정 town_area_suffixes). 대소문자를 가리지 않는다: 액트 마을은 G3_town, 엔드게임 마을은 G_Endgame_Town이다."""
+        return area.lower().endswith(self.towns)
+
     def inside_run(self, area):
         """판이 이어지는 동안 들어간 하위 지역인지(대탐험 섬의 우두머리 방 등). 은신처로 돌아오기 전이라 맵 안과 같이 다룬다.
         마을과 캠페인 지역은 판이 끝나는 줄 없이 와도(다른 캐릭터로 접속) 하위 지역이 아니다."""
-        return self.tracker.in_map and not area.endswith(self.towns) and not area.startswith(self.homes + self.campaign)
+        return self.tracker.in_map and not self.is_town(area) and not area.startswith(self.homes + self.campaign)
+
+    def note_away(self, area, live):
+        """판으로 세지 않는 지역에 다녀왔는지 적어 둔다. 그 뒤의 캡처는 다른 곳의 전리품일 수 있어 앞 판의 캡처를 덮어쓰지
+        않는다(Actions.capture). 메모리에만 두고, 지금 쓰인 줄로만 정한다. 은신처와 마을은 다녀온 것으로 치지 않는다."""
+        if self.in_waystone_map or self.tracker.in_map:
+            self.away = None
+        elif live and not area.startswith(self.homes) and not self.is_town(area):
+            self.away = self.label(area)
 
     def check_uncounted(self, event):
         """기록 중에 다음 판을 기다리는 경로석이 있는데 판으로 세지 않는 지역에 들어갔으면 지역마다 한 번 알린다.
@@ -285,7 +304,7 @@ class LogFollower:
         지역(excluded_area_prefixes), 판이 이어지는 하위 지역에서는 알리지 않는다."""
         area = event.area
         if (self.in_waystone_map or self.tracker.in_map or area in self.uncounted or area.startswith(self.homes)
-                or area.startswith(self.excluded) or area.endswith(self.towns)):
+                or area.startswith(self.excluded) or self.is_town(area)):
             return
         if self.store.open_batch() is None or self.store.pending_waystone() is None:
             return
@@ -372,6 +391,7 @@ class LogFollower:
             area = last_area(path, start, self.parser)
             if area:        # 켠 직후 은신처에 있는 흔한 경우. 판 계산과 '맵 밖을 안다'(area_known)에는 쓰지 않는다
                 self.at_home = area.startswith(self.homes)
+                self.began_in_map = area.startswith(self.maps) and not area.startswith(self.excluded)
                 if publish:
                     publish()
         for lines, pos in follow(path, start):
@@ -384,6 +404,75 @@ class LogFollower:
             if publish and (self.changed or (self.tracker.in_map, self.at_home) != was):
                 self.changed = False
                 publish()
+
+
+def start_update_check(cfg, found):
+    """watch를 켤 때 한 번 새 버전을 확인한다(사용자 결정 2026-12-24, docs/distribution.md). 요청은 따로 띄운 프로세스가 하고
+    (https 모듈을 watch에 불러오지 않게) 스레드 하나가 그 끝을 막혀서 기다린다. 실패하면 조용히 넘어가고 다시 하지 않는다.
+    found(정보): 새 버전이 있을 때 기다리는 스레드에서 부른다."""
+    import subprocess
+    import threading
+    from .menu import CREATE_NO_WINDOW, command
+    if not cfg.get("update_check", True):
+        return
+
+    def run():
+        try:
+            out = subprocess.run(command("check-update"), cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, env=dict(os.environ, PYTHONIOENCODING="utf-8"),
+                                 creationflags=CREATE_NO_WINDOW, timeout=30).stdout
+            for line in out.decode("utf-8", errors="replace").splitlines():
+                if line.startswith("[새 버전] "):
+                    found(json.loads(line.partition("] ")[2]))
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            print(f"  [업데이트] 새 버전을 확인하지 못했습니다: {err}")
+    threading.Thread(target=run, name="update-check", daemon=True).start()
+
+
+def update_result():
+    """지난 업데이트의 결과를 알릴 이벤트(한 번만) 또는 None. 업데이트한 적이 없으면 폴더가 없어 아무것도 불러오지 않는다."""
+    import threading
+    work = paths.path("update")
+    if not os.path.isdir(work):
+        return None
+    from . import selfupdate
+    result = selfupdate.take_result(work)
+    listing, last = paths.path("update_old"), str(result.get("old")) if result else None
+    done = result is not None and result.get("state") == "done"
+    older = done and bool(selfupdate.older(listing, last))
+
+    def clean():
+        selfupdate.clean_up(work)
+        if older:
+            selfupdate.remove_older(listing, last)
+    threading.Thread(target=clean, name="update-clean", daemon=True).start()
+    if result is None:
+        return None
+    return {"type": "menu", "name": "app_update", "state": "result_" + str(result.get("state")), "version": str(result.get("version")),
+            "text": result.get("text"), "old": os.path.basename(last), "older": older, "origin": result.get("origin")}
+
+
+def in_map_now(follower, cfg):
+    """업데이트를 거절할 맵 안인지: 진행 중인 판, 경로석 맵, 또는 켤 때 로그 끝이 맵이고 게임이 켜져 있음."""
+    if follower.tracker.in_map or follower.in_waystone_map:
+        return True
+    if not follower.began_in_map or follower.area_known:
+        return False
+    from .reminder import game_rect
+    return game_rect(cfg.get("game_window_class")) is not None
+
+
+UPDATE_IN_MAP = "맵 안입니다. 은신처로 돌아온 뒤 누르세요."
+UPDATE_WINDOWS = "통계 만들기, 설정 창, 아이템 데이터 받기 가운데 하나가 돌고 있습니다. 끝난 뒤 누르세요."
+
+
+def make_updater(info, cfg, follower, post, tell, status, running, quit, changed):
+    """새 버전을 찾았을 때만 부른다. running(): 이 프로그램 폴더에서 띄운 다른 명령이 도는지."""
+    from . import selfupdate
+    return selfupdate.Updater(
+        info, cfg, ROOT, paths.path("update"), os.path.join(paths.path("logs"), "update.log"), post, tell, status,
+        lambda: UPDATE_IN_MAP if in_map_now(follower, cfg) else UPDATE_WINDOWS if running() else None,
+        stop_edit_server, quit, changed)
 
 
 def already_running(cfg, ask=None, request=None):
@@ -480,6 +569,7 @@ def _watch(cfg, replay, image, overlay, inst):
     if reason:      # 오버레이 없이는 자동으로 받지 않는다(진행을 보일 곳이 없다)
         print(f"  [아이템 데이터] {reason}. 오버레이를 켜고 watch를 다시 켜면 받습니다(또는 python -m tracker update-data).")
     loop, actions = start_hotkeys(cfg, image, in_map, recording=bid is not None, since=since, on_front=on_front)
+    actions.away = lambda: follower.away
     follower.on_uncounted = lambda text, ids: loop.call(lambda: actions.area_notice(text, ids), "판이 아닌 지역")
 
     def quit_requested():
@@ -497,15 +587,42 @@ def _watch(cfg, replay, image, overlay, inst):
     from . import tray
     icon = tray.Tray(tray.stats_opener(ROOT, paths.path("logs"), lambda: follower.in_waystone_map, lambda ev: icon.event(ev)),
                      quit_from_tray, tray.status_reader(loop, actions), recording=bid is not None)
+    ctx = {}
+
+    def update_quit():
+        import _thread
+        print(UPDATE_QUIT)
+        _thread.interrupt_main()
+
+    def tell_update(ev, origin="tray"):
+        print(f"  [업데이트] {' '.join(tray.view.menu_popup(ev, 0).lines)}")
+        icon.event(ev)
+
+    def update_found(info):
+        updater = make_updater(info, cfg, follower, lambda fn, *args: fn(*args), tell_update,
+                               lambda: icon.status() or icon.last, icon.on_stats.running, update_quit,
+                               lambda: icon.set_update(updater.offer, on_update))
+        on_update = lambda agreed: updater.click("tray", agreed)
+        print(f"  [업데이트] 새 버전이 있습니다({info['version']}). 트레이 아이콘의 메뉴에서 업데이트할 수 있습니다.")
+        ctx["updater"] = updater
+        icon.set_update(updater.offer, on_update)
     try:
         icon.start()
         actions.listeners.append(icon.set_status)
+        last = update_result()
+        if last:
+            icon.update_asked = True
+            tell_update(last)
+        if not image:
+            start_update_check(cfg, update_found)
         follower.run()
     except KeyboardInterrupt:
         pass
     finally:
         icon.stop()
         loop.stop()
+        if "updater" in ctx:
+            ctx["updater"].release(loop.helper_gone)
 
 
 def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front, inst=None):
@@ -566,6 +683,7 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
     }
     commands.update(stats=lambda: menu("stats"), settings=lambda: menu("settings"))     # [통계]·[설정], 아래 menu
     commands["grid"] = lambda: pick_cells()     # [보상 칸 정하기], 아래 pick_cells
+    commands["app_update"] = lambda agreed: ctx["updater"].click("overlay", agreed)     # 새 버전이 있을 때만 보인다
 
     def quit_watch(why="[끝내기] 오버레이에서 [끝내기]를 눌러 끝냅니다."):
         # Ctrl+C와 같은 길: 메인 루프를 멈추면 아래 finally가 단축키(도우미 포함)를 정리한다
@@ -632,6 +750,7 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
     actions.listeners.append(lambda state: bridge.post(view.set_status, state))
     follower.on_uncounted = lambda text, ids: loop.call(lambda: actions.area_notice(text, ids), "판이 아닌 지역")
     actions.at_home = lambda: follower.at_home
+    actions.away = lambda: follower.away
     loop.call(actions.publish, "처음 상태")
     reader = threading.Thread(target=follower.run, args=(lambda: loop.call(actions.publish, "상태"),),
                               name="log", daemon=True)
@@ -657,6 +776,8 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
         if refusal:
             tell({"type": "menu", "name": name, "state": "refused", "text": refusal})
             return
+        if name == "settings" and "updater" in ctx:
+            args += ("--new-version", ctx["updater"].info["version"])
         try:
             started = launcher().start(name, MENU_COMMANDS[name] + (("--auto",) if auto else ()) + args)
         except OSError as err:
@@ -842,6 +963,26 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
     if os.path.exists(shot):        # 지난번에 강제로 꺼져 남은 그림
         discard_shot()
 
+    def tell_update(ev, origin):
+        view.event(ev)
+        view.notice(" ".join(ui.view.menu_popup(ev, 0).lines))
+        # 맵 안에서는 띄우지 않는다. 실패와 "받아 두었습니다"는 은신처로 돌아오면 오버레이가 알린다
+        later = ev["state"] in ("waiting", "failed") and view.status is not None and view.status["in_map"]
+        if origin == "tray" and not later:
+            icon.event(ev)
+
+    def update_found(info):
+        ctx["updater"] = make_updater(info, cfg, follower, bridge.post, tell_update, lambda: view.status,
+                                      lambda: any(running(name) for name in MENU_COMMANDS),
+                                      lambda: quit_watch(UPDATE_QUIT), offer_update)
+        print(f"  [업데이트] 새 버전이 있습니다({info['version']}).")
+        offer_update()
+
+    def offer_update():
+        offer = ctx["updater"].offer
+        view.set_update(offer)
+        icon.set_update(offer, lambda agreed: bridge.post(ctx["updater"].click, "tray", agreed))
+
     # Ctrl+C: tkinter가 기다리는 동안에는 파이썬의 KeyboardInterrupt가 늦으므로 콘솔 신호를 받아 창을 닫는다
     handler_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
@@ -855,6 +996,12 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
     try:
         icon.start()
         actions.listeners.append(icon.set_status)
+        last = update_result()
+        if last:
+            icon.update_asked = last["origin"] == "tray"
+            tell_update(last, last["origin"])
+        if not image:
+            start_update_check(cfg, lambda info: bridge.post(update_found, info))
         root.mainloop()
     except KeyboardInterrupt:
         pass
@@ -863,6 +1010,8 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
         bridge.close()
         loop.stop()
         ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, False)
+        if "updater" in ctx:
+            ctx["updater"].release(loop.helper_gone)
 
 
 # 오버레이의 [통계]·[설정]이 따로 띄우는 명령
@@ -870,6 +1019,7 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
 MENU_COMMANDS = {"stats": ("stats",), "settings": ("setup",), "update": ("update-data",),
                  "grid": ("set-grid",)}
 TRAY_QUIT = "[끝내기] 트레이 아이콘에서 [끝내기]를 눌러 끝냅니다."
+UPDATE_QUIT = "[업데이트] 새 버전으로 바꾸려고 끝냅니다."
 PROGRESS = "[진행]"     # update-data가 진행을 알리는 줄의 머리. watch가 이 줄만 옆 창에 보인다
 
 SECONDS_PER_CAPTURE = 2.5   # 분석 예상 시간 안내용(1080p, 21칸 캡처에서 잰 값)
@@ -1304,7 +1454,7 @@ def glyph_status_text(cfg):
     return "보상 개수를 읽을 글자 모양이 아직 없습니다. 보상을 몇 번 캡처한 뒤 [만들기…]로 만드세요."
 
 
-def setup(cfg):
+def setup(cfg, new_version=None):
     from . import settings
     from .gamedata import fetch_leagues
     from .setupwindow import open_setup
@@ -1326,7 +1476,8 @@ def setup(cfg):
             os.startfile(url + "#/glyphs")
         return bool(url)
 
-    changes = open_setup(None, cfg, lambda: fetch_leagues(cfg), recording, (glyph_status_text(cfg), open_glyphs))
+    changes = open_setup(None, cfg, lambda: fetch_leagues(cfg), recording, (glyph_status_text(cfg), open_glyphs),
+                         new_version)
     if changes is None:
         print("취소했습니다. 설정은 그대로입니다.")
         return
@@ -1431,6 +1582,9 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "hotkey-helper":     # 관리자 권한 단축키 도우미(watch가 띄움, 숨김 명령)
         from .hotkey_helper import helper_main
         sys.exit(helper_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "apply-update":      # 새 버전의 폴더에서 watch가 띄움(숨김 명령). 데이터는 건드리지 않는다
+        from .update_files import apply_main
+        sys.exit(apply_main(sys.argv[2:]))
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     ap = argparse.ArgumentParser(prog=os.path.basename(sys.argv[0]) if frozen else "tracker")
     ap.add_argument("--version", action="version", version=f"poe2-tracker {__version__}")
@@ -1457,7 +1611,11 @@ def main():
     g.add_argument("--image", required=True, help="인벤토리를 연 화면의 스크린샷 PNG 파일")
     g.add_argument("--at", default="0,0", help=argparse.SUPPRESS)       # 그림의 왼쪽 위의 화면 좌표
     g.add_argument("--shot", action="store_true", help=argparse.SUPPRESS)   # watch가 찍은 그림: 읽고 지운다
-    sub.add_parser("setup")
+    su = sub.add_parser("setup")
+    su.add_argument("--new-version", help=argparse.SUPPRESS)        # watch가 찾은 새 버전
+    sub.add_parser("check-update", help=argparse.SUPPRESS)          # watch를 켤 때 한 번
+    fu = sub.add_parser("fetch-update", help=argparse.SUPPRESS)     # 업데이트를 누를 때
+    fu.add_argument("--info", required=True)
     args = ap.parse_args()
     prepare_data_dir()
     from . import settings
@@ -1471,7 +1629,16 @@ def main():
     elif args.cmd == "tablets":
         tablets(cfg, args.clear)
     elif args.cmd == "setup":
-        setup(cfg)
+        setup(cfg, args.new_version)
+    elif args.cmd in ("check-update", "fetch-update"):
+        from . import update_files
+        from .filelog import FileLog
+        log = FileLog(os.path.join(paths.path("logs"), "update.log"), warn=lambda text: None).write
+        if args.cmd == "check-update":
+            sys.exit(update_files.check_main(cfg, log))
+        if not frozen:
+            sys.exit("소스로 실행할 때는 스스로 바꾸지 않습니다.")
+        sys.exit(update_files.fetch_main(cfg, json.loads(args.info), os.path.dirname(sys.executable), paths.path("update"), log))
     elif args.cmd == "set-grid":
         set_grid(cfg, args.image, args.at, args.shot)
     elif args.cmd == "scan":

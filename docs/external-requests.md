@@ -45,6 +45,14 @@
 - 같은 문서에 PoE2 고유 아이템 시세 경로도 있다: `/poe2/api/economy/stash/current/item/overview?league={리그}&type=UniqueWeapons` 등(`UniqueArmours`, `UniqueAccessories`, `UniqueFlasks`, `UniqueCharms`, `UniqueJewels`, `UniqueSanctumRelics`, `UniqueTablets`, `PrecursorTablets`). 아직 쓰지 않는다.
 - 리그 목록(`/poe2/api/economy/leagues`)의 첫 항목이 현재 챌린지 리그다. `league` 설정은 실제로 플레이하는 리그와 맞춰야 한다. 지금은 `Standard`와 `Hardcore`만 있다.
 
+새 버전 확인과 받기 (사용자 결정 2026-12-24, `distribution.md` "업데이트 알림과 프로그램 안에서 업데이트"). 둘 다 `tracker/update_files.py`가 따로 띄운 프로세스에서 보내고, 헤더는 설정의 `user_agent`와 `Accept`뿐이다. 인증 값, 지금 버전, 사용자나 PC를 알 수 있는 것은 싣지 않는다. 자동 재시도가 없다.
+- **확인**: `GET https://api.github.com/repos/HoonGi-95/poe2-map-tracker/releases/latest`. `watch`를 켤 때 한 번. 설정 `update_check`로 끈다.
+  - 근거(GitHub 공식 문서, 2026-12-24에 읽음): 이 주소는 초안도 사전 릴리스도 아닌 가장 최근 릴리스를 준다([releases](https://docs.github.com/en/rest/releases/releases)). `Accept: application/vnd.github+json`을 권하고, `User-Agent`가 없는 요청은 거절된다([getting started](https://docs.github.com/en/rest/using-the-rest-api/getting-started-with-the-rest-api)). 버전 헤더 `X-GitHub-Api-Version`도 쓰라고 적혀 있지만 필수라고는 하지 않아 보내지 않는다.
+  - 약관([이용 약관 H절 API Terms](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service), 2026-12-24에 읽음): "Abuse or excessively frequent requests to GitHub via the API may result in the temporary or permanent suspension"(남용이나 지나치게 잦은 요청은 일시·영구 정지가 될 수 있다). 무엇이 남용인지는 GitHub가 정하고 횟수 기준은 적혀 있지 않다. 켤 때 한 번이고 자동 재시도가 없어 잦은 요청으로 보지 않는다.
+  - 한도: 인증 없는 요청은 시간당 60번이고, 넘으면 403이나 429가 온다([rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)). 한 번 켤 때 한 번이라 닿기 어렵고, 닿으면 그때는 알리지 않고 넘어간다.
+- **받기**: 사용자가 업데이트를 누를 때만, 릴리스 정보의 `browser_download_url` 하나. `https://github.com/HoonGi-95/poe2-map-tracker/releases/download/<태그>/<파일>`과 똑같은 주소만 보낸다. 0.1.0의 zip은 16.2 MB다.
+  - 넘어가는 곳: 릴리스 자산 문서는 200과 302를 모두 처리하라고 하지만 호스트는 적지 않는다([assets](https://docs.github.com/en/rest/releases/assets)). 자체 실행기 문서의 허용 목록은 릴리스 자산을 `release-assets.githubusercontent.com`에서 받는다고 적는다([self-hosted runners](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)). 그래서 https의 `*.githubusercontent.com`으로만 따라가고 다른 곳이면 멈춘다. 실제 응답이 어디로 가는지는 개발에서 보지 않았다.
+
 지운 요청 (2026-12-22, `decisions.md`): 가이드 창(Edge가 여는 페이지), 빌드 가져오기의 옵션 문구·젬 아이콘(Exiled Exchange 2 `stats.ndjson`, GGG 이미지 서버), 게임 파일 이름표의 표 구조(GitHub `poe-tool-dev/dat-schema`), 패시브 트리 자료(GitHub `grindinggear/poe2-skilltree-export`), 빌드 공유 링크(PoB AI가 보내던 것)와 이 PC 안의 PoB AI 확인. 다시 넣으려면 새 요청으로 보고 사용자에게 먼저 확인한다. 그때의 조건은 git 기록의 이 문서에 있다.
 
 이 PC 안의 요청: `stats`가 앞서 띄운 편집 서버를 끄는 요청과 통계 화면의 편집 요청은 `127.0.0.1`로만 간다(`web-api.md`).

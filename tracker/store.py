@@ -575,6 +575,11 @@ class Store:
         return [(cid, image, json.loads(grid))
                 for cid, image, grid in self.db.execute(sql + " ORDER BY c.id", (COMPLETED,))]
 
+    def capture_source(self, cid):
+        """그 캡처의 지금 (taken_at, 이미지, grid dict). 없으면(버림) None."""
+        row = self.db.execute("SELECT taken_at, image, grid FROM captures WHERE id=?", (cid,)).fetchone()
+        return row and (row[0], row[1], json.loads(row[2]))
+
     def _edited_rewards(self):
         """사용자가 고친 적이 있는 보상 줄 id들(되돌린 편집도). 되돌려 놓은 모름 칸을 경로석·서판이라고 다시 빼지 않으려고."""
         ids = set()
@@ -641,7 +646,7 @@ class Store:
                 count_unknown(self.db, capture_id), capture_id))
         return len(gone)
 
-    def save_rewards(self, capture_id, cells, analyzed_at, excluded=None, judged=None):
+    def save_rewards(self, capture_id, cells, analyzed_at, excluded=None, judged=None, taken_at=None):
         """분석 결과로 그 캡처의 보상을 바꾼다. cells: [dict(row, col, dx, dy, item_id, category, name, count, guess)].
         모름 칸 수를 돌려준다.
         손 편집이 우선한다(edits.py): 손으로 추가하거나 고친 줄(source)은 남기고, 그 칸(행, 열)과 손으로 지운 칸은
@@ -649,7 +654,19 @@ class Store:
         excluded: 보상에서 뺀 칸 [[행, 열, 종류]](여러 칸짜리는 뒤에 행 수, 열 수). 가려 보지 않았으면 None. 사용자가 고친 칸은
         뺀 칸으로 세지 않고, 고쳤다가 되돌려 놓은 모름 칸도 빼지 않고 그 줄을 그대로 둔다(여러 칸짜리는 지웠거나
         되돌려 놓은 칸이 섞여 있어도 직사각형을 남긴다. 사용자가 아이템을 정한 칸이 든 것은 분석이 만들지 않는다: named_cells).
-        judged: 가려 본 종류들. None이면 excluded가 있을 때 경로석·서판."""
+        judged: 가려 본 종류들. None이면 excluded가 있을 때 경로석·서판.
+        taken_at: 분석한 그림의 captures.taken_at. 그 사이 캡처를 다시 찍었거나(값이 다름) 버렸으면 아무것도 쓰지 않고 None을
+        돌려준다(다시 찍은 캡처는 분석하지 않은 채로 남는다). 대조와 쓰기 사이에 watch가 끼어들지 못하게 쓰기 잠금을 먼저 잡는다."""
+        with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            if taken_at is not None and self.db.execute("SELECT 1 FROM captures WHERE id=? AND taken_at=?",
+                                                        (capture_id, taken_at)).fetchone() is None:
+                return None
+            return self._write_rewards(capture_id, cells, analyzed_at, excluded, judged)
+
+    def _write_rewards(self, capture_id, cells, analyzed_at, excluded, judged):
+        """save_rewards의 쓰기(그 트랜잭션 안에서)."""
         if judged is None:
             judged = ICON_KINDS if excluded is not None else ()
         kept = {(r, c) for r, c in self.db.execute(
@@ -679,7 +696,6 @@ class Store:
         self.db.execute("UPDATE captures SET analyzed_at=?, unknown=?, excluded=?, judged=? WHERE id=?",
                         (analyzed_at, unknown, None if excluded is None else json.dumps(excluded),
                          ",".join(sorted(judged)), capture_id))
-        self.db.commit()
         return unknown
 
     def reward_categories(self):

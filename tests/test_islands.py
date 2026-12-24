@@ -78,6 +78,18 @@ class Island(Base):
         self.feed(area("10:05:00", "FakePlace_B"))
         self.assertEqual(len(self.notes), 2)
 
+    def test_the_endgame_town_is_a_town(self):
+        """엔드게임 마을의 ID는 대문자다(G_Endgame_Town). 알리지 않고, 판이 이어지는 하위 지역으로도 보지 않는다."""
+        self.wait_waystone()
+        self.feed(area("10:00:00", "HideoutX"), area("10:01:00", "G3_town"), area("10:02:00", "G_Endgame_Town"))
+        self.assertEqual((self.notes, self.follower.away), ([], None))
+        for town in ("G3_town", "G_Endgame_Town"):
+            self.feed(area("10:03:00", "MapA"), area("10:04:00", town))
+            self.assertTrue(self.follower.tracker.in_map, town)     # 판 판정은 그대로다
+            self.assertFalse(self.follower.in_waystone_map, town)
+        self.feed(area("10:05:00", "MapA"), area("10:06:00", "HideoutX"))
+        self.assertEqual(self.runs(), [("MapA", "completed", 180)])
+
     def test_uncounted_area_is_quiet_when_not_recording_or_replaying(self):
         self.wait_waystone()
         self.follower.feed_lines([area("10:01:00", "FakePlace_A")], live=False)

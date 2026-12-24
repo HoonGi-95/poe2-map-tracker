@@ -145,6 +145,14 @@ class RealHelper(unittest.TestCase):
         self.assertIsNone(link.register(1, *hotkeys.parse_key(KEY)))
         link.close()
 
+    def test_gone_only_after_the_process_ended(self):
+        link, why, logs = self.start()
+        self.assertIsNotNone(link, why)
+        self.assertFalse(link.gone.is_set())
+        link.close()
+        self.assertTrue(link.gone.wait(10))
+        self.assertIsNotNone(self.spawn.procs[0].poll())
+
     def test_other_account_is_refused(self):
         # 도우미 토큰의 사용자가 watch가 넘긴 SID와 다르면(가짜 SID) 연결하지 않고 끝 코드 3
         link, why, _ = self.start(sid="S-1-5-21-1-2-3-1001", timeout=20)
