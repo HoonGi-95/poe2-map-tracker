@@ -682,6 +682,7 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
         "suspend": lambda on: ctx["loop"].call(lambda: ctx["loop"].suspend(on), "키 쉬기"),
     }
     commands.update(stats=lambda: menu("stats"), settings=lambda: menu("settings"))     # [통계]·[설정], 아래 menu
+    commands["glyphs"] = lambda: menu("glyphs")     # [숫자 알려 주기]: 숫자를 익히지 않아 값을 못 낼 때만 보인다
     commands["grid"] = lambda: pick_cells()     # [보상 칸 정하기], 아래 pick_cells
     commands["app_update"] = lambda agreed: ctx["updater"].click("overlay", agreed)     # 새 버전이 있을 때만 보인다
 
@@ -731,8 +732,19 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
         bridge.post(view.set_key_states, {action_of[name]: (spec, ok) for name, (spec, ok, _) in results.items()
                                           if name in action_of})
 
+    from .capturevalue import STATS, UPDATING, Valuer
+    valuer = Valuer(ROOT, lambda key, value: bridge.post(view.set_value, key, value), log=log)
+
+    def on_event(ev):
+        # 캡처를 저장한 직후(단축키 스레드): 그 판의 가치를 따로 도는 짧은 프로세스가 알아본다. 저장된 그림만 읽는다
+        value = (ev["type"] in ("captured", "discarded") and ev["taken_at"] and ev["occupied"]
+                 and cfg["overlay"].get("capture_value", True))
+        bridge.post(view.event, dict(ev, valuing=bool(value)))
+        if value:
+            valuer.start(ev["id"], ev["taken_at"])
+
     loop, actions = start_hotkeys(cfg, image, in_map, recording=recording, since=since, log=log,
-                                  on_event=lambda ev: bridge.post(view.event, ev), screen_guard=guard,
+                                  on_event=on_event, screen_guard=guard,
                                   on_front=front, on_keys=on_keys,
                                   on_warn=lambda text: bridge.post(view.notice, text, "warn"))
     actions.ask_capture = bool(cfg["overlay"].get("capture_confirm", True))     # 물을 곳은 오버레이뿐이다
@@ -748,6 +760,7 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
     if not image:
         actions.grid_problem = grid_problem
     actions.listeners.append(lambda state: bridge.post(view.set_status, state))
+    actions.listeners.append(lambda state: valuer.stop() if state["in_map"] or follower.in_waystone_map else None)
     follower.on_uncounted = lambda text, ids: loop.call(lambda: actions.area_notice(text, ids), "판이 아닌 지역")
     actions.at_home = lambda: follower.at_home
     actions.away = lambda: follower.away
@@ -768,19 +781,25 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
 
     def menu(name, text=None, auto=False, args=()):
         """[통계]·[설정](메인 스레드): 그 명령을 따로 프로세스로 띄운다. 경로석 맵 안이면 통계는 거절한다.
-        아이템 데이터를 받는 동안에도 통계는 거절한다(받는 파일을 통계가 같이 읽고 쓰지 않게).
+        아이템 데이터를 받는 동안에도 통계와 글자 모양 화면은 거절한다(받는 파일을 같이 읽고 쓰지 않게).
+        통계와 받기가 도는 동안 캡처 직후의 가치 계산은 쉰다(끝나면 menu_ended가 풀고 이어서 한다).
         name이 update면 auto_update가 부른 아이템 데이터 받기(text: 받는 까닭, auto: 사용자가 직접 받기를 하지 않음)."""
         refusal = ui.view.menu_refusal(name, {"in_map": follower.in_waystone_map})   # 자동 받기와 같은 맵 판정
-        if not refusal and name == "stats" and running("update"):
+        if not refusal and name in ("stats", "glyphs") and running("update"):
             refusal = "아이템 데이터를 받는 중입니다. 다 받은 뒤에 누르세요."
         if refusal:
             tell({"type": "menu", "name": name, "state": "refused", "text": refusal})
             return
         if name == "settings" and "updater" in ctx:
             args += ("--new-version", ctx["updater"].info["version"])
+        pause = {"stats": STATS, "update": UPDATING}.get(name) if not running(name) else None
+        if pause:
+            valuer.hold(pause)      # 띄우기 전에: 둘이 겹쳐 돌지 않게
         try:
             started = launcher().start(name, MENU_COMMANDS[name] + (("--auto",) if auto else ()) + args)
         except OSError as err:
+            if pause:
+                valuer.release()
             print(f"  [{name}] 띄우지 못했습니다: {err}")
             tell({"type": "menu", "name": name, "state": "failed", "text": f"띄우지 못했습니다: {err}"})
             return
@@ -891,6 +910,8 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
         # update-data가 찍는 "[진행] …"만 옆 창에 보인다(기다리는 스레드에서 오므로 메인 스레드로 넘긴다)
         if name == "update" and line.startswith(PROGRESS):
             bridge.post(update_progress, line[len(PROGRESS):].strip())
+        elif name == "stats" and line.startswith(DEFERRED):
+            ctx["deferred"] = line[len(DEFERRED):].strip()      # 끝날 때 옆 창에 붙인다(menu_ended)
 
     def update_progress(text):
         view.notice(f"아이템 데이터 받는 중: {text}")
@@ -906,6 +927,9 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
     def menu_ended(name, code, log_file):
         from .menu import last_line
         view.set_menu(name, False)
+        if name in ("stats", "update") and not running(name):    # 끝난 것을 알리는 사이 다시 눌렀으면 그것이 끝날 때
+            valuer.release()        # 시세나 아이템 데이터를 새로 받았거나 분석이 끝났다
+        deferred = ctx.pop("deferred", None) if name == "stats" else None
         if name == "grid":
             discard_shot()          # 창이 읽기 전에 끝났어도 그림이 남지 않게
         if code != 0:
@@ -927,6 +951,8 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
             icons = datastate.icon_failures_text(paths.path("gamedata")) if name in ("update", "stats") else None
             if icons:
                 text = f"{text or ui.view.MENU_TEXT[('stats', 'done')][0]} {icons}."
+            if deferred and ui.view.at_home(view.status):
+                text = f"{text or ui.view.MENU_TEXT[('stats', 'done')][0]} {deferred}"
             show({"type": "menu", "name": name, "state": "done", "text": text})
             if name == "update":
                 view.notice("아이템 데이터를 받았습니다.")
@@ -1010,6 +1036,7 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
         icon.stop()
         bridge.close()
         loop.stop()
+        valuer.stop()
         ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, False)
         if "updater" in ctx:
             ctx["updater"].release(loop.helper_gone)
@@ -1018,23 +1045,67 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
 # 오버레이의 [통계]·[설정]이 따로 띄우는 명령
 # update는 단추가 아니라 아이템 데이터가 필요할 때 watch가 띄운다(auto_update)
 MENU_COMMANDS = {"stats": ("stats",), "settings": ("setup",), "update": ("update-data",),
-                 "grid": ("set-grid",)}
+                 "grid": ("set-grid",), "glyphs": ("open-glyphs",)}
 TRAY_QUIT = "[끝내기] 트레이 아이콘에서 [끝내기]를 눌러 끝냅니다."
 UPDATE_QUIT = "[업데이트] 새 버전으로 바꾸려고 끝냅니다."
 PROGRESS = "[진행]"     # update-data가 진행을 알리는 줄의 머리. watch가 이 줄만 옆 창에 보인다
 
+DEFERRED = "[미룸]"     # stats가 글자 모양이 없어 미룬 캡처를 알리는 줄의 머리. watch가 끝날 때 옆 창에 보인다
+
 SECONDS_PER_CAPTURE = 2.5   # 분석 예상 시간 안내용(1080p, 21칸 캡처에서 잰 값)
 
 
-def analyze_captures(cfg, store, captures):
-    """캡처들을 분석한다. 시작할 때 몇 개인지와 예상 시간을 알리고 한 줄씩 진행을 찍는다."""
+def analyze_captures(cfg, store, captures, stop=None):
+    """캡처들을 분석한다(부르는 쪽이 analysislock.held를 잡은 채로). 시작할 때 몇 개인지와 예상 시간을 알리고 한 줄씩 진행을 찍는다."""
     from .actions import now_text
     from .analysis import analyze
     from .inventory import load_recognizer
 
     print(f"캡처 {len(captures)}개를 분석합니다. 약 {len(captures) * SECONDS_PER_CAPTURE:.0f}초 걸립니다"
           "(아이템이 많으면 더).")
-    return analyze(store, captures, image_dir(), lambda grid: load_recognizer(cfg, ROOT, grid), now_text())
+    return analyze(store, captures, image_dir(), lambda grid: load_recognizer(cfg, ROOT, grid), now_text(), stop=stop)
+
+
+def reread_captures(cfg, store, stop=None):
+    """숫자를 (더) 익힌 뒤 한 번: 그 전에 분석한 캡처의 모름 칸을 다시 읽는다(analysis.reread)."""
+    from . import marks_files
+    from .actions import now_text
+    from .analysis import reread
+    from .inventory import NotReady, load_recognizer
+
+    made = {c["cell"]: c["made_at"] for c in marks_files.status(store.db, cfg, ROOT)["cells"] if c["source"] == "data"}
+    if not made or not datastate.ready(paths.path("gamedata")):
+        return 0
+    try:
+        return reread(store, image_dir(), lambda grid: load_recognizer(cfg, ROOT, grid), made.get, now_text(), stop=stop)[0]
+    except NotReady:
+        return 0
+
+
+def analyze_waiting(cfg, cell):
+    """숨은 명령 analyze-waiting(편집 서버가 숫자를 익힌 직후 띄움, learnwork.py): 그 칸 크기의 미룬 캡처를 분석하고, 전에 분석한 캡처의
+    모름 칸을 다시 읽는다. 시세를 받지 않는다. 맵에 들어가 있으면(기록 중인 판이 진행 중) 하지 않고, 도중에 들어가면 그 캡처까지만 한다.
+    못 한 것은 [통계] 때 된다."""
+    from .analysislock import held
+    from .learnwork import PREFIX
+
+    store = Store(db_path(), cfg["league"])
+
+    def in_map():
+        return store.active_run() is not None
+
+    def tell(**result):
+        print(PREFIX + json.dumps(result, ensure_ascii=False), flush=True)
+
+    if not datastate.ready(paths.path("gamedata")):
+        return tell(state="data", captures=0)
+    with held(in_map) as mine:      # 앞의 분석이 끝나기를 기다린다. 그 사이 맵에 들어가면 그만둔다
+        if not mine or in_map():
+            return tell(state="map", captures=0)
+        ready, _, _ = split_by_marks(cfg, [c for c in store.captures() if abs(round(c[2]["pitch"]) - cell) <= 1])
+        done = analyze_captures(cfg, store, ready, in_map)[0] if ready else 0
+        again = reread_captures(cfg, store, in_map)
+    tell(state="map" if in_map() else "done", captures=done, again=again)
 
 
 def recheck_captures(cfg, store):
@@ -1106,6 +1177,66 @@ def price_basis(cfg, store):
     return current_prices(needed, fetch, data.cached_price_table)
 
 
+def analyze_capture(cfg, cid):
+    """숨은 명령 analyze-capture(watch가 캡처 직후 띄움, capturevalue.py): 그 캡처의 묶음에서 아직 분석하지 않은 캡처를 분석하고
+    그 판과 묶음의 가치를 capturevalue.PREFIX 줄(JSON)로 찍는다. 그 판을 먼저 하고, 다른 판이 밀려 있었으면 다 한 뒤 한 번 더 찍는다.
+    화면은 읽지 않고, 시세는 받아 둔 파일만 쓴다(요청하지 않음). 계산은 통계와 같은 report.collect다."""
+    from . import marks_files, report
+    from .analysislock import held
+    from .capturevalue import PREFIX
+    from .gamedata import GameData
+    from .pricing import current_prices
+
+    def tell(**result):
+        print(PREFIX + json.dumps(result, ensure_ascii=False), flush=True)
+
+    store = Store(db_path(), cfg["league"])
+    where, source = store.capture_run(cid), store.capture_source(cid)
+    if where is None or source is None:
+        return tell(state="gone")
+    run_id, batch_id, league = where
+    if not datastate.ready(paths.path("gamedata")):
+        return tell(state="data")
+    first = store.captures(batch=batch_id, run=run_id)
+    if split_by_marks(cfg, first)[1]:
+        return tell(state="marks")
+    if first:       # 다른 분석이 도는 중이면 기다렸다가, 그 사이 분석되지 않은 것만 한다(맵에 들어가면 watch가 이 프로세스를 끝낸다)
+        with held():
+            ready, _, _ = split_by_marks(cfg, store.captures(batch=batch_id, run=run_id))
+            if ready:
+                analyze_captures(cfg, store, ready)
+    mode = marks_files.analyze_mode(cfg, ROOT, round(source[2]["pitch"]), marks_files.without_cells(cfg))
+
+    def value():
+        now = store.capture_source(cid)
+        if now is None or now[0] != source[0]:      # 그 사이 버렸거나 다시 찍었다
+            return {"state": "gone"}
+        data = GameData(paths.path("gamedata"))
+        needed = {league: store.reward_categories().get(league) or cfg["price_categories"]}
+        basis = current_prices(needed, data.cached_price_table, data.cached_price_table)
+        rows = report.collect(store.db, basis, cfg.get("min_unit_divine", 0) or 0, batch=batch_id)
+        batch = next(iter(rows.values()))[0]
+        run = next((r for r in batch.runs if r.run_id == run_id), None)
+        if run is None or not run.analyzed:
+            return {"state": "failed"}
+        if not basis.has(league):
+            return {"state": "prices"}
+        return {"state": "value", "as_of": basis.span(league)[0], "without": mode == "without",
+                "run": {"id": run.run_id, "seconds": run.seconds, "divine": run.divine, "chaos": run.chaos, "items": run.known,
+                        "unknown": run.unknown, "unpriced": run.unpriced, "excluded": run.excluded},
+                "batch": {"runs": len(batch.counted), "seconds": batch.seconds, "divine": batch.divine,
+                          "per_hour": batch.per_hour(batch.divine), "unknown": batch.unknown, "unpriced": batch.unpriced,
+                          "unanalyzed": batch.unanalyzed}}
+    tell(**value())
+    others = lambda: split_by_marks(cfg, [c for c in store.captures(batch=batch_id) if c[0] not in {f[0] for f in first}])[0]
+    if others():
+        with held():
+            rest = others()
+            if rest:
+                analyze_captures(cfg, store, rest)
+        tell(**value())
+
+
 def stats(cfg, open_browser=True, reanalyze=False, read_only=False):
     """분석하지 않은 캡처를 분석하고(reanalyze면 전부 다시), 지금 시세로 가치를 계산해 통계를 만든다.
     시세 요청은 이 명령을 실행한 이 한 번에서만 나간다.
@@ -1120,21 +1251,26 @@ def stats(cfg, open_browser=True, reanalyze=False, read_only=False):
     fixed = store.reparse_items(lambda text: itemtext.parse(text, cfg["item_text"]))
     if fixed:
         print(f"서판·경로석 {fixed}개의 해석을 원문에서 다시 만들었습니다.")
-    captures = store.captures(only_new=not reanalyze)
-    if captures and not datastate.ready(paths.path("gamedata")):
-        # 캡처는 그대로 두고 분석만 미룬다. 데이터를 받은 뒤 통계를 다시 만들면 그때 분석한다
-        print(f"아이템 데이터가 아직 없어 캡처 {len(captures)}개의 분석을 미룹니다. "
-              "데이터를 받은 뒤 통계를 다시 만들면 분석합니다.")
-    elif captures:
-        from .inventory import MARKS_MISSING, MARKS_WITHOUT
-        ready, waiting, without = split_by_marks(cfg, captures)
-        for cell, n in sorted(waiting.items()):
-            print(f"{MARKS_MISSING.format(cell=cell)}. 미룬 캡처 {n}개.")
-        for cell, n in sorted(without.items()):
-            print(f"{MARKS_WITHOUT.format(cell=cell)}. 캡처 {n}개.")
-        if ready:
-            analyze_captures(cfg, store, ready)
-    recheck_captures(cfg, store)
+    from .analysislock import held
+    with held(on_wait=lambda: print("다른 캡처 계산이 끝나기를 기다립니다.", flush=True)):     # 끝난 캡처는 아래에서 다시 하지 않는다
+        captures = store.captures(only_new=not reanalyze)
+        if captures and not datastate.ready(paths.path("gamedata")):
+            # 캡처는 그대로 두고 분석만 미룬다. 데이터를 받은 뒤 통계를 다시 만들면 그때 분석한다
+            print(f"아이템 데이터가 아직 없어 캡처 {len(captures)}개의 분석을 미룹니다. "
+                  "데이터를 받은 뒤 통계를 다시 만들면 분석합니다.")
+        elif captures:
+            from .inventory import MARKS_MISSING, MARKS_WITHOUT
+            ready, waiting, without = split_by_marks(cfg, captures)
+            for cell, n in sorted(waiting.items()):
+                print(f"{MARKS_MISSING.format(cell=cell)}. 미룬 캡처 {n}개.")
+            if waiting:
+                print(f"{DEFERRED} 캡처 {sum(waiting.values())}장은 숫자를 한 번 알려 주면 계산됩니다.")
+            for cell, n in sorted(without.items()):
+                print(f"{MARKS_WITHOUT.format(cell=cell)}. 캡처 {n}개.")
+            if ready:
+                analyze_captures(cfg, store, ready)
+        reread_captures(cfg, store)
+        recheck_captures(cfg, store)
     basis = price_basis(cfg, store)
     minimum = cfg.get("min_unit_divine", 0) or 0
     leagues = report.collect(store.db, basis, minimum)
@@ -1249,9 +1385,13 @@ def edit_server(cfg, foreground=False, view=""):
 
     store = Store(db_path(), cfg["league"])
     data = GameData(paths.path("gamedata"))
-    needed = {league or cfg["league"]: cats for league, cats in store.reward_categories().items()}
-    basis = current_prices(needed, data.cached_price_table, data.cached_price_table)
-    basis.stale.clear()     # stats가 방금 받은(또는 받지 못한) 그 시세다. 받지 못한 분류는 missing에 남는다
+    def cached_basis():
+        needed = {league or cfg["league"]: cats for league, cats in store.reward_categories().items()}
+        found = current_prices(needed, data.cached_price_table, data.cached_price_table)
+        found.stale.clear()
+        return found
+
+    basis = cached_basis()      # stats가 방금 받은(또는 받지 못한) 그 시세다. 받지 못한 분류는 missing에 남는다
     minimum = cfg.get("min_unit_divine", 0) or 0
     builder = editserver.Builder(store.db, basis, cfg["league"], minimum, image_dir(), "", editable=True)
     builder.masters = masters.choices(cfg)
@@ -1267,7 +1407,9 @@ def edit_server(cfg, foreground=False, view=""):
         print(f"[{now_text()}] {text}", file=out or sys.stdout, flush=True)
 
     from .marks_learn import Desk
-    desk = Desk(store.db, cfg, ROOT, image_dir(), now_text, builder.capture_view, log)
+    from .learnwork import Work
+    desk = Desk(store.db, cfg, ROOT, image_dir(), now_text, builder.capture_view, log, Work(ROOT, log=log))
+    desk.cached_basis = cached_basis
     server = editserver.Server(editserver.Site(store.db, builder, now_text(), marks=desk), editor,
                                os.path.join(ROOT, "web"), image_dir(), log=log,
                                port=edit_server_info().get("port"), view=view,
@@ -1448,7 +1590,7 @@ def set_grid(cfg, image, at="0,0", shot=False):
 
 
 def glyph_status_text(cfg):
-    """설정 창의 '글자 모양' 줄. 지금 설정한 칸 크기에 기준 모양이 있는지와 분석을 미룬 캡처 수. 기록이 없으면 DB를
+    """설정 창의 '숫자 알려 주기' 줄. 지금 설정한 칸 크기에 기준 모양이 있는지와 분석을 미룬 캡처 수. 기록이 없으면 DB를
     만들지 않는다."""
     import sqlite3
     from . import marks_files
@@ -1465,18 +1607,29 @@ def glyph_status_text(cfg):
     cell = st["setting_cell"]
     here = next((c for c in st["cells"] if c["cell"] == cell), None)
     if here and here["source"] == "data":
-        return f"칸 {cell}px: 이 PC에서 만든 것이 있습니다. 해상도를 바꿨으면 다시 만드세요."
+        return f"칸 {cell}px: 숫자를 익혔습니다. 해상도를 바꿨으면 다시 알려 주세요."
     if here and here["source"] == "program":
         return f"칸 {cell}px: 프로그램에 든 것을 씁니다."
     if here and here["without"]:
-        return (f"칸 {cell}px: 글자 모양 없이 분석합니다(고른 설정). 보상의 아이템 종류만 나오고 개수·등급은 '모름'입니다. "
-                "[만들기…]로 만들면 그 뒤의 캡처부터 개수를 읽습니다.")
+        return (f"칸 {cell}px: 숫자를 읽지 않고 분석합니다(고른 설정). 보상의 아이템 종류만 나오고 개수·등급은 '모름'입니다. "
+                "[알려 주기…]를 하면 개수를 읽습니다.")
     if st["waiting"]:
-        return (f"칸 {cell}px의 글자 모양이 없어 보상 개수를 읽지 못합니다(캡처 {st['waiting']}장의 분석을 미룸). "
-                "[만들기…]로 캡처에 보이는 숫자를 적어 만드세요.")
+        return (f"칸 {cell}px: 아직 보상 개수를 읽지 못합니다(캡처 {st['waiting']}장이 계산을 기다림). "
+                "[알려 주기…]로 캡처에 보이는 숫자를 한 번 알려 주세요.")
     if any(c["captures"] for c in st["cells"]):
-        return f"칸 {cell}px의 글자 모양이 없습니다. [만들기…]로 캡처에 보이는 숫자를 적어 만드세요."
-    return "보상 개수를 읽을 글자 모양이 아직 없습니다. 보상을 몇 번 캡처한 뒤 [만들기…]로 만드세요."
+        return f"칸 {cell}px: 아직 보상 개수를 읽지 못합니다. [알려 주기…]로 캡처에 보이는 숫자를 한 번 알려 주세요."
+    return "아직 보상 개수를 읽지 못합니다. 보상을 몇 번 캡처한 뒤 [알려 주기…]로 숫자를 알려 주세요."
+
+
+def open_glyphs(cfg):
+    """편집 서버를 띄우고 통계 창에 [숫자 알려 주기]를 연다(이 PC 안. 밖으로 요청하지 않는다). 열었으면 True.
+    설정 창의 [알려 주기…]와 오버레이의 [숫자 알려 주기](숨은 명령 open-glyphs)가 쓴다."""
+    from . import statswindow
+    view = "#/glyphs"
+    url, same = start_edit_server(view=view)
+    if url:
+        statswindow.show(url, cfg.get("stats_window"), reuse=same, view=view)
+    return bool(url)
 
 
 def setup(cfg, new_version=None):
@@ -1494,16 +1647,8 @@ def setup(cfg, new_version=None):
         finally:
             store.db.close()
 
-    def open_glyphs():
-        """편집 서버를 띄우고 통계 창에 [글자 모양]을 연다(이 PC 안. 밖으로 요청하지 않는다)."""
-        from . import statswindow
-        view = "#/glyphs"
-        url, same = start_edit_server(view=view)
-        if url:
-            statswindow.show(url, cfg.get("stats_window"), reuse=same, view=view)
-        return bool(url)
-
-    changes = open_setup(None, cfg, lambda: fetch_leagues(cfg), recording, (glyph_status_text(cfg), open_glyphs),
+    changes = open_setup(None, cfg, lambda: fetch_leagues(cfg), recording,
+                         (glyph_status_text(cfg), lambda: open_glyphs(cfg)),
                          new_version)
     if changes is None:
         print("취소했습니다. 설정은 그대로입니다.")
@@ -1642,6 +1787,11 @@ def main():
     su = sub.add_parser("setup")
     su.add_argument("--new-version", help=argparse.SUPPRESS)        # watch가 찾은 새 버전
     sub.add_parser("check-update", help=argparse.SUPPRESS)          # watch를 켤 때 한 번
+    ac = sub.add_parser("analyze-capture", help=argparse.SUPPRESS)  # watch가 캡처 직후 띄움
+    ac.add_argument("--capture", type=int, required=True)
+    sub.add_parser("open-glyphs", help=argparse.SUPPRESS)           # 오버레이의 [숫자 알려 주기]
+    p = sub.add_parser("analyze-waiting", help=argparse.SUPPRESS)   # 편집 서버가 숫자를 익힌 직후 띄운다
+    p.add_argument("--cell", type=int, required=True)
     fu = sub.add_parser("fetch-update", help=argparse.SUPPRESS)     # 업데이트를 누를 때
     fu.add_argument("--info", required=True)
     args = ap.parse_args()
@@ -1667,6 +1817,13 @@ def main():
         if not frozen:
             sys.exit("소스로 실행할 때는 스스로 바꾸지 않습니다.")
         sys.exit(update_files.fetch_main(cfg, json.loads(args.info), os.path.dirname(sys.executable), paths.path("update"), log))
+    elif args.cmd == "analyze-capture":
+        analyze_capture(cfg, args.capture)
+    elif args.cmd == "analyze-waiting":
+        analyze_waiting(cfg, args.cell)
+    elif args.cmd == "open-glyphs":
+        if not open_glyphs(cfg):
+            sys.exit("숫자 알려 주기 화면을 열지 못했습니다. [통계]를 누른 뒤 [정리할 것]의 숫자 알려 주기로 가세요.")
     elif args.cmd == "set-grid":
         set_grid(cfg, args.image, args.at, args.shot)
     elif args.cmd == "scan":

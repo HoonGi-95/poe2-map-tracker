@@ -33,11 +33,12 @@ LOCKED = ("기록 중(묶음 #{bid})이라 리그와 로그 파일을 바꾸지 
           "보상을 읽을 칸만 바꾸려면 리그와 로그 파일을 원래대로 두고 저장하세요.")
 GRID_NOTE = "인벤토리를 열고, 게임 위 아이콘을 펼쳐\n[더 보기] → [보상 칸 정하기]를 누르세요."
 KEYS_NOTE = "키 바꾸기: 게임 위 아이콘을 펼쳐 [더 보기] → [단축키]"
-# 캡처 알림 설정: (config의 overlay 항목, 이름, 짧은 설명). 줄을 더하면 카드에 그대로 늘어난다
+# 캡처 알림 설정: (config의 overlay 항목, 이름, 짧은 설명 또는 ""). 줄을 더하면 카드에 그대로 늘어난다(작은 화면의 한도: test_settings)
 REMINDERS = (("capture_banner", "화면 위쪽 알림 띠", "은신처에서, 캡처할 판이 있으면 알려 줍니다"),
              ("next_step", "다음 할 일 안내", "은신처에서 누를 키를 보여 줍니다. 익숙해지면 끄세요"),
-             ("icon_capture", "아이콘 반짝임과 오른쪽 클릭 캡처", "캡처할 판이 있을 때"),
-             ("capture_confirm", "캡처한 뒤 \"저장할까요?\" 묻기", "끄면 바로 저장합니다"))
+             ("icon_capture", "캡처할 판이 있으면 아이콘 반짝임·오른쪽 클릭 캡처", ""),
+             ("capture_confirm", "캡처한 뒤 \"저장할까요?\" 묻기", "끄면 바로 저장합니다"),
+             ("capture_value", "캡처한 뒤 이번 판의 가치 보이기", ""))
 SEND_COPY = "등록 키(F4)가 Ctrl+C를 대신 누르기"
 SEND_COPY_NOTE = "끄면 게임에 입력을 보내지 않습니다. 아이템에 직접\nCtrl+C를 누른 뒤 등록 키를 누르세요."
 STATS_APP = "통계를 프로그램 창으로 열기"
@@ -45,8 +46,8 @@ STATS_APP_NOTE = "끄면 기본 브라우저로 엽니다. 창은 Microsoft Edge
 UPDATE_CHECK = "켤 때 새 버전이 있는지 확인"
 UPDATE_CHECK_NOTE = "GitHub에 한 번 물어봅니다. 누르기 전에는 받지 않습니다."
 UPDATE_FOUND = "새 버전 {version} · 트레이 메뉴에서 받기"
-GLYPHS_OPENING = "통계 화면의 [글자 모양]을 여는 중…"
-GLYPHS_FAILED = "통계 화면을 열지 못했습니다. 오버레이의 [통계]를 누른 뒤 [정리할 것]의 글자 모양 익히기로 가세요."
+GLYPHS_OPENING = "통계 화면의 [숫자 알려 주기]를 여는 중…"
+GLYPHS_FAILED = "통계 화면을 열지 못했습니다. 오버레이의 [통계]를 누른 뒤 [정리할 것]의 숫자 알려 주기로 가세요."
 
 
 class Card:
@@ -86,8 +87,8 @@ class Card:
 class SetupWindow:
     def __init__(self, root, data_dir, cfg, fetch_leagues, recording=None, glyphs=None, new_version=None):
         """new_version: watch가 찾은 새 버전의 번호 또는 None. data_dir: 데이터 폴더(None이면 paths.data_dir()). recording() -> 이 리그의 열린 묶음 id 또는 None.
-        glyphs: (상태 글, 화면 열기) 글자 모양 줄. 상태 글은 창을 열 때 한 번 정한 것, 화면 열기()는 단추를 누를 때
-        따로 스레드에서 부르고 열었으면 True(편집 서버를 띄우고 통계 화면의 [글자 모양]을 연다). None이면 줄을 두지 않는다."""
+        glyphs: (상태 글, 화면 열기) 숫자 알려 주기 줄. 상태 글은 창을 열 때 한 번 정한 것, 화면 열기()는 단추를 누를 때
+        따로 스레드에서 부르고 열었으면 True(편집 서버를 띄우고 통계 화면의 [숫자 알려 주기]를 연다). None이면 줄을 두지 않는다."""
         self.root, self.cfg, self.fetch_leagues = root, cfg, fetch_leagues
         self.recording = recording or (lambda: None)
         self.glyphs = glyphs
@@ -186,14 +187,14 @@ class SetupWindow:
         theme.link(card.side, "파일에서…", self.pick_grid).pack(anchor="e")
 
     def _build_glyphs(self, parent):
-        # 글자 모양(개수·등급 표시를 읽을 기준 모양)은 이 PC의 캡처로 통계 화면에서 만든다(docs/recognition.md "기준 모양 만들기")
+        # 숫자를 읽을 기준 모양은 이 PC의 캡처로 통계 화면에서 만든다(docs/recognition.md "기준 모양 만들기")
         if not self.glyphs:
             return
-        card = self.glyphs_card = Card(parent, "글자 모양", WIDTH)
+        card = self.glyphs_card = Card(parent, "숫자 알려 주기", WIDTH)
         self.glyphs_label = card.note
         card.note.configure(text=self.glyphs[0])
         card.note.grid(row=2, column=0, sticky="w", pady=(px(parent, 2), 0))
-        self.glyphs_button = theme.button(card.side, "만들기…", self.open_glyphs)
+        self.glyphs_button = theme.button(card.side, "알려 주기…", self.open_glyphs)
         self.glyphs_button.pack(anchor="e")
 
     def _build_reminders(self, parent):
@@ -229,8 +230,9 @@ class SetupWindow:
     def option(card, row, name, note, variable):
         p = lambda n: px(card.body, n)
         theme.check(card.body, name, variable).grid(row=row, column=0, columnspan=2, sticky="w", pady=(p(3), 0))
-        theme.label(card.body, note, theme.SMALL, "text2").grid(row=row + 1, column=0, columnspan=2, sticky="w",
-                                                               padx=(p(22), 0))
+        if note:
+            theme.label(card.body, note, theme.SMALL, "text2").grid(row=row + 1, column=0, columnspan=2, sticky="w",
+                                                                   padx=(p(22), 0))
 
     # ---- 보이기
 
@@ -343,7 +345,7 @@ class SetupWindow:
         self.show_grid()
 
     def open_glyphs(self):
-        """통계 화면의 [글자 모양]을 연다. 편집 서버가 뜰 때까지 몇 초 걸리므로 따로 스레드에서(창이 멈추지 않게)."""
+        """통계 화면의 [숫자 알려 주기]를 연다. 편집 서버가 뜰 때까지 몇 초 걸리므로 따로 스레드에서(창이 멈추지 않게)."""
         import threading
         self.glyphs_button.config(state="disabled")
         self.say(GLYPHS_OPENING)
@@ -372,7 +374,7 @@ class SetupWindow:
     def glyphs_opened(self, ok):
         try:
             self.glyphs_button.config(state="normal")
-            self.say(*(("통계 화면의 [글자 모양]을 열었습니다.", "good") if ok else (GLYPHS_FAILED, "crit")))
+            self.say(*(("통계 화면의 [숫자 알려 주기]를 열었습니다.", "good") if ok else (GLYPHS_FAILED, "crit")))
         except tk.TclError:     # 그 사이 창을 닫았다
             pass
 

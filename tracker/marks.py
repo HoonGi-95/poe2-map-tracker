@@ -11,11 +11,17 @@
   - 글자가 덜 맞거나, 다른 글자와 점수 차가 작을 때
   - 읽은 글자 옆에 글자 비슷한 것이 더 있을 때(한 글자를 놓쳤을 수 있다)
 - 영역 어디에도 글자 비슷한 것이 없으면 '표시 없음'이다. 개수라면 1개다.
+- 기준 모양에 숫자가 다 없거나 확인이 덜 된 것이면(careful) 읽은 것을 한 번 더 의심한다. 획이 기준 모양과 거의 그대로
+  겹치고, 둘레에 설명하지 못한 글자 같은 덩어리가 없을 때만 읽는다. 없는 숫자를 닮은 숫자로 읽거나(8을 3으로)
+  못 보고 지나치지(18을 1로, 8을 '표시 없음'으로) 않게.
+- 등급 표시의 기준 모양(I, V, X)이 없으면 배우지 않은 규칙으로 읽는다(marks_parts.roman).
 """
 import json
 import re
 from dataclasses import dataclass
 from typing import Optional
+
+from . import marks_parts
 
 INK_MIN = 110       # 글자 획: 가장 어두운 채널이 이 이상(흰색~밝은 회색)
 INK_SPREAD = 70     # 글자 획: 채널 사이 차이가 이 이하(색이 없음)
@@ -29,6 +35,8 @@ PAIR_MIN = 4        # 점수 차가 작은 두 글자를 가를 때: 이긴 쪽 
 PAIR_RATIO = 0.25   # 진 쪽 편을 드는 픽셀이 이긴 쪽의 이 비율 이하여야 한다
 JOIN = range(-1, 4)     # 이웃한 글자 상자가 겹치는 픽셀 수(테두리를 같이 쓰거나 획이 닿는다)
 LOOK = range(-4, 4)     # 더 붙은 글자가 있는지 살피는 범위. JOIN보다 넓다
+CAREFUL = 0.12          # careful: 기준 모양의 획과 화면의 획이 다른 픽셀이 획의 이 비율 이하여야 한다(가장 닮은 3과 8이 0.27)
+APART = 7               # careful: 53px에서 읽은 글자들 둘레 이만큼 안에 글자 같은 덩어리가 더 있으면 모름
 
 
 class _Glyph:
@@ -84,6 +92,11 @@ class _Area:
             self.ink.append(ink)
             self.dark.append(dark)
 
+    def pixels(self):
+        """(획, 테두리) 픽셀의 (x, y) 집합."""
+        return tuple({(x, y) for y, bits in enumerate(line) for x in range(self.w) if bits >> x & 1}
+                     for line in (self.ink, self.dark))
+
 
 UNKNOWN = None      # 읽지 못함
 
@@ -123,10 +136,11 @@ def _wins(area, a, b):
 class _Line:
     """한 종류의 표시(개수 또는 등급). 영역과 글자 모양들."""
 
-    def __init__(self, spec, scale):
+    def __init__(self, spec, scale, cell_scale=1.0):
         x0, y0, x1, y1 = spec["area"]
         self.x0, self.y0 = round(x0 * scale), round(y0 * scale)
         self.w, self.h = round(x1 * scale) - self.x0, round(y1 * scale) - self.y0
+        self.scale = cell_scale
         self.max_glyphs = spec["max_glyphs"]
         self.anchor = spec["anchor"]
         a, b = spec["anchor_at"]
@@ -183,15 +197,50 @@ class _Line:
         apart = [k for k in LOOK if k not in JOIN]
         return None, not self._best(area, spots(apart))
 
-    def read(self, rows, cx, cy):
+    def read(self, rows, cx, cy, careful=False):
         """칸(왼쪽 위 cx, cy)에서 이 표시를 읽는다. '' 표시 없음, 문자열, 또는 UNKNOWN."""
-        area = _Area(rows, cx + self.x0, cy + self.y0, self.w, self.h)
+        area = self.area(rows, cx, cy)
+        line = self._placed(rows, cx, cy, area)
+        if line is UNKNOWN or (careful and not self._explained(area, line)):
+            return UNKNOWN
+        return "".join(p.glyph.name for p in line)
+
+    def area(self, rows, cx, cy, any_hue=False):
+        return _Area(rows, cx + self.x0, cy + self.y0, self.w, self.h, any_hue)
+
+    def _explained(self, area, line):
+        """놓인 글자들이 영역의 글자 같은 획을 다 설명하는가. 기준 모양에 없는 숫자가 있으면 False가 된다:
+        닮은 숫자로 읽었으면 획이 남거나 모자라고, 못 보고 지나쳤으면 글자 같은 덩어리가 남는다."""
+        ink, dark = area.pixels()
+        comps = marks_parts.components(ink)
+        drawn = {}
+        for p in line:
+            drawn[p] = {(p.x + x, p.y + y) for y, bits in enumerate(p.glyph.ink) for x in range(p.glyph.w) if bits >> x & 1}
+        used = set().union(*drawn.values())
+        mine = [c for c in comps if c & used]
+        rest = [c for c in comps if not c & used]
+        if line:
+            extra = set().union(*mine) - used
+            for p, pixels in drawn.items():
+                near = sum(1 for x, y in extra if p.x - 1 <= x <= p.x + p.glyph.w)
+                if len(pixels - ink) + near > CAREFUL * len(pixels):
+                    return False
+            if any(not line[0].x - 1 <= x <= line[-1].x + line[-1].glyph.w for x, _ in extra):
+                return False
+        heights = sorted(sum(1 for bits in g.ink if bits) for g in self.glyphs)
+        apart = max(1, round(APART * self.scale))
+        lo = line[0].x - apart if line else min(self.anchor_at) - apart
+        hi = line[-1].x + line[-1].glyph.w + apart if line else max(self.anchor_at) + apart
+        return not marks_parts.anything(rest, ink, dark, area.w, area.h, heights[len(heights) // 2], lo, hi)
+
+    def _placed(self, rows, cx, cy, area):
+        """읽은 글자들의 자리(왼쪽부터). 빈 목록은 표시 없음."""
         found = self._best(area, self._anchor_spots)
         if not found:
             # 흰 글자는 없다. 색 있는 글자(빨간 표시 등)가 뚜렷하면 표시 없음이 아니라 모름이다.
             # 색 있는 밝은 픽셀은 아이콘에도 흔하므로 이쪽은 확실히 맞을 때만 본다.
-            colored = _Area(rows, cx + self.x0, cy + self.y0, self.w, self.h, any_hue=True)
-            return UNKNOWN if self._best(colored, self._anchor_spots, STRICT) else ""
+            colored = self.area(rows, cx, cy, any_hue=True)
+            return UNKNOWN if self._best(colored, self._anchor_spots, STRICT) else []
         seed, ok = self._decide(area, found)
         if seed is None:
             return UNKNOWN
@@ -209,7 +258,7 @@ class _Line:
                     line.insert(0, glyph)
                 if len(line) > self.max_glyphs:
                     return UNKNOWN
-        return "".join(p.glyph.name for p in line)
+        return line
 
 
 @dataclass
@@ -218,6 +267,8 @@ class CellMarks:
     mark: Optional[str]     # 오른쪽 아래 표시('' 없음, 'II', 'XIX' 등). 읽지 못하면 None
 
 
+BASE_CELL = 53      # 픽셀로 적은 여유 값들을 잰 칸 크기
+MARK_HEIGHT = 10    # 그 크기에서 등급 표시 글자의 획 높이
 CELL_TOLERANCE = 1  # 기준 모양의 칸 크기와 이만큼(px)까지 달라도 읽는다
 
 
@@ -232,14 +283,15 @@ class MarkReader:
         self.profile_cell = profile["cell"]
         self.supported = abs(cell - profile["cell"]) <= CELL_TOLERANCE
         scale = cell / profile["cell"]
-        self.count_line = _Line(profile["count"], scale)
-        self.mark_line = _Line(profile["mark"], scale)
-        # 이 PC에서 만든 기준 모양(marks_learn.py)은 글자가 다 없을 수 있다. 없는 글자는 '글자 비슷한 것'으로도 잡히지
-        # 않아 '표시 없음'(개수 1, 등급 없음)으로 잘못 읽히므로, 숫자가 하나라도 없으면 개수를, I가 없으면 등급 표시를
-        # 읽지 않고 모름으로 둔다. 없는 V·X는 pick_item이 readable로 가린다
-        names = {g.name for g in self.count_line.glyphs}
-        self.counts_complete = all(d in names for d in "0123456789")
-        self.marks_usable = "I" in self.mark_letters
+        size = cell / BASE_CELL
+        self.count_line = _Line(profile["count"], scale, size)
+        self.mark_line = _Line(profile["mark"], scale, size)
+        # 이 PC에서 만든 기준 모양(marks_learn.py)은 숫자가 다 없을 수 있다. 없는 숫자가 든 칸을 닮은 숫자나 '표시 없음'(1개)으로
+        # 읽지 않게 더 의심하며 읽는다. 숫자는 다 있어도 견본이 모자라 확인이 덜 된 것(profile["careful"])도 같다
+        self.digits = {g.name for g in self.count_line.glyphs}
+        self.counts_complete = self.digits >= set("0123456789")
+        self.careful = not self.counts_complete or bool(profile.get("careful"))
+        self.by_rule = not {g.name for g in self.mark_line.glyphs} >= set("IVX")
 
     @classmethod
     def load(cls, path, cell):
@@ -251,9 +303,9 @@ class MarkReader:
                 f"이 해상도에서는 개수와 등급 표시를 읽지 않고 '모름'으로 둡니다.")
 
     def count(self, rows, x0, y0):
-        if not self.supported or not self.counts_complete:
+        if not self.supported or not self.digits:
             return None
-        text = self.count_line.read(rows, x0, y0)
+        text = self.count_line.read(rows, x0, y0, self.careful)
         if text is UNKNOWN:
             return None
         if text == "":
@@ -263,16 +315,24 @@ class MarkReader:
         return int(text)
 
     def mark(self, rows, x0, y0):
-        if not self.supported or not self.marks_usable:
+        if not self.supported:
             return UNKNOWN
-        return self.mark_line.read(rows, x0, y0)
+        if not self.by_rule:
+            return self.mark_line.read(rows, x0, y0)
+        line = self.mark_line
+        area = line.area(rows, x0, y0)
+        args = area.w, area.h, MARK_HEIGHT * line.scale, line.anchor_at, line.scale
+        text = marks_parts.roman(*area.pixels(), *args)
+        if text == "":      # 흰 글자는 없다. 색 있는 글자(빨간 표시 등)로 읽히면 표시 없음이 아니라 모름이다
+            text = UNKNOWN if marks_parts.roman(*line.area(rows, x0, y0, any_hue=True).pixels(), *args) else ""
+        return text if not text or from_roman(text) is not None else UNKNOWN
 
     def read(self, rows, x0, y0, need_mark=True):
         return CellMarks(self.count(rows, x0, y0), self.mark(rows, x0, y0) if need_mark else None)
 
     @property
     def mark_letters(self):
-        return {g.name for g in self.mark_line.glyphs}
+        return set("IVX") if self.by_rule else {g.name for g in self.mark_line.glyphs}
 
 
 class NoGlyphs:
@@ -281,14 +341,13 @@ class NoGlyphs:
     아이콘으로 아이템은 고르고, 등급을 가려야 하는 아이템은 pick_item이 모름으로 둔다. '표시 없음 = 1개'로 읽는 일이 없다."""
     supported = False
     counts_complete = False
-    marks_usable = False
     mark_letters = frozenset()
 
     def __init__(self, cell):
         self.cell = cell
 
     def unsupported_message(self, cell):
-        return (f"칸 {cell}px의 글자 모양이 없어 글자 모양 없이 분석합니다(사용자가 고름). "
+        return (f"칸 {cell}px의 숫자를 익히지 않아 숫자를 읽지 않고 분석합니다(사용자가 고름). "
                 "아이템 종류는 알아보고 개수와 등급 표시는 '모름'으로 둡니다.")
 
     def count(self, rows, x0, y0):

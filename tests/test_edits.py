@@ -68,10 +68,64 @@ class Migration(unittest.TestCase):
                     self.assertIn("source", cols(table), table)
                 self.assertTrue({"op", "target", "before", "after", "undone_at"} <= cols("edits"))
                 self.assertTrue({"edit_id", "kind", "row_id", "ident", "data"} <= cols("trash"))
-                self.assertEqual(store.db.execute("SELECT source FROM batches").fetchone(), (None,))
+                self.assertEqual(store.db.execute("SELECT source, name FROM batches").fetchone(), (None, None))
             finally:
                 store.db.close()
             Store(path, "Standard").db.close()      # 두 번 열어도 된다
+
+
+class Names(EditBase):
+    def test_name_change_clear_and_undo(self):
+        self.assertIsNone(self.batch()["name"])
+        first = self.ed.batch_name(1, "  환영 셋 ")
+        self.assertEqual((first["batches"], self.batch()["name"], self.batch()["source"]), ([1], "환영 셋", None))
+        self.assertEqual(self.ed.list_edits()[0]["summary"], "묶음 1 이름 없음 → '환영 셋'")
+        second = self.ed.batch_name(1, "둘째")
+        with self.assertRaises(EditError):
+            self.ed.undo(first["edit"])             # 나중 편집부터
+        self.ed.undo(second["edit"])
+        self.assertEqual(self.batch()["name"], "환영 셋")
+        cleared = self.ed.batch_name(1, "   ")
+        self.assertIsNone(self.batch()["name"])
+        self.ed.undo(cleared["edit"])
+        self.ed.undo(first["edit"])
+        self.assertIsNone(self.batch()["name"])
+
+    def test_open_batch_and_same_names_are_fine(self):
+        self.ed.batch_name(1, "같은 이름")
+        self.ed.batch_name(2, "같은 이름")          # 묶음 2는 기록 중
+        self.assertEqual((self.batch(2)["status"], self.batch(2)["name"]), ("open", "같은 이름"))
+        self.assertEqual(self.store.batch_name(2), "같은 이름")
+
+    def test_bad_names(self):
+        self.ed.batch_name(1, "가" * 40)
+        for bad in ("가" * 41, "두\n줄", "두\r줄", "탭\t뒤", "줄\u2028뒤", "\u202e뒤집힘", "\u200b", "\u200e\u200f", "\u061c", "\u2060", "\ufeff", "가\u200b나",
+                    "\U0001f468\u200d\U0001f469", "\u3164", "\u115f \u1160", "\u2800", "\ufe0f", "\u0301", "\ud800", 7, ["가"], "가" * 40, " " + "가" * 40):
+            with self.assertRaises(EditError, msg=repr(bad)):
+                self.ed.batch_name(1, bad)
+        with self.assertRaises(EditError):
+            self.ed.batch_name(99, "없는 묶음")
+        self.assertEqual(self.batch()["name"], "가" * 40)
+
+    def test_ordinary_names_are_kept(self):
+        for name in ("환영 셋", "Ritual x3 (T16)", "7", "★ 1/2 · 50% #3", "가\u3000나", "\u1112\u1161\u11ab", "e\u0301", "\U0001f525",
+                     "\u2764\ufe0f", "\U0001f44d\U0001f3fd", "\U0001f1f0\U0001f1f7", "1\ufe0f\u20e3"):
+            self.ed.batch_name(1, name)
+            self.assertEqual(self.batch()["name"], name)
+
+    def test_deleted_batch_keeps_its_name(self):
+        named = self.ed.batch_name(1, "돌아올 이름")["edit"]
+        res = self.ed.batch_delete(1)
+        self.assertIn("묶음 1('돌아올 이름') 삭제", self.ed.list_edits()[0]["summary"])
+        with self.assertRaises(EditError):
+            self.ed.undo(named)
+        self.ed.undo(res["edit"])
+        self.assertEqual(self.batch()["name"], "돌아올 이름")
+
+    def test_name_in_the_text_report(self):
+        self.assertNotIn("이름:", report.text(report.collect(self.store.db, self.basis), self.basis))
+        self.ed.batch_name(1, "글로 본 이름")
+        self.assertIn("      이름: 글로 본 이름", report.text(report.collect(self.store.db, self.basis), self.basis))
 
 
 class Runs(EditBase):

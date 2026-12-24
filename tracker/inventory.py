@@ -43,6 +43,7 @@ class Recognizer:
     empty_below: float
     excluded: dict = field(default_factory=dict)    # {아이콘 키: 뺄 아이템}. 비었으면 빼지 않는다
     large: Optional[dict] = None    # config의 large_items. None이면 여러 칸짜리를 찾지 않는다
+    count_layout: object = None     # 기준 모양에 없는 숫자가 있을 때만: 개수 자리의 배치(marks_learn.LineLayout)
 
     @property
     def judged(self):
@@ -56,12 +57,12 @@ class Recognizer:
 
 
 # 글자 기준 모양 파일(assets/marks-53px.json)은 게임 화면에서 뽑은 것이라 실행 파일에 넣지 않는다(docs/decisions.md
-# 2026-12-09, docs/distribution.md). 각 PC에서 통계 화면의 [글자 모양]으로 만든다(marks_learn.py). 그 칸 크기의 것이
+# 2026-12-09, docs/distribution.md). 각 PC에서 통계 화면의 [숫자 알려 주기]로 만든다(marks_learn.py). 그 칸 크기의 것이
 # 없으면 분석을 미룬다(캡처는 그대로 둔다). 사용자가 그 칸 크기를 '모양 없이 분석'으로 골랐으면 개수·등급은 모름으로
 # 두고 아이콘만 알아본다(marks.NoGlyphs, 사용자 결정 2026-12-11). 어디서 읽는지는 marks_files.for_cell
 MARKS_MISSING = ("칸 {cell}px의 개수·등급 표시를 읽을 글자 기준 모양이 아직 없어 캡처 분석을 미룹니다(캡처는 그대로 남습니다). "
-                 "통계 화면의 [글자 모양]에서 이 PC의 캡처로 만들거나, 그 화면에서 '모양 없이 분석'을 고르세요")
-MARKS_WITHOUT = ("칸 {cell}px은 글자 모양 없이 분석합니다(고른 설정): 아이템 종류는 알아보고 개수·등급 표시는 '모름'으로 둡니다. "
+                 "통계 화면의 [숫자 알려 주기]에서 캡처에 보이는 숫자를 알려 주거나, 그 화면의 [자세히]에서 '모양 없이 분석'을 고르세요")
+MARKS_WITHOUT = ("칸 {cell}px은 숫자를 읽지 않고 분석합니다(고른 설정): 아이템 종류는 알아보고 개수·등급 표시는 '모름'으로 둡니다. "
                  "개수는 통계 화면의 [정리할 것]에서 적을 수 있습니다")
 
 
@@ -110,10 +111,14 @@ def load_recognizer(cfg, root, grid, log=print):
         reader = NoGlyphs(grid.cell)
     else:
         reader = MarkReader.load(marks, grid.cell)
+    layout = None
+    if reader.supported and not reader.counts_complete:
+        from .marks_learn import layouts
+        layout = layouts(cfg, grid.cell)["count"]
     if not reader.supported:
         log(reader.unsupported_message(grid.cell))
     return Recognizer(matcher, reader, data.names_by_icon(), cfg["item_marks"],
-                      cfg["match"]["empty_below"], excluded, large_items(cfg))
+                      cfg["match"]["empty_below"], excluded, large=large_items(cfg), count_layout=layout)
 
 
 def large_items(cfg):

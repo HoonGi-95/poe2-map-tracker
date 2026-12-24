@@ -187,6 +187,22 @@ class Writing(ServerBase):
         self.assertEqual([b["id"] for b in self.get("/api/batches?league=Standard")[1]["batches"]], [2])
         self.assertEqual(self.get("/api/batches/1")[0], 404)
 
+    def test_batch_name(self):
+        body = {"op": "batch.name", "batch": 1, "name": "<b>이름</b>"}
+        self.assertEqual(self.edit(body, token=False)[0], 403)
+        self.assertEqual(self.edit(body, origin=False)[0], 403)
+        self.assertEqual(self.edit({"op": "batch.name", "batch": 1})[0], 400)        # 빠진 것은 '지우기'가 아니다
+        status, res = self.edit(body)
+        self.assertEqual(status, 200, res)
+        name = lambda: (self.get("/api/batches/1")[1]["batch"]["name"], self.get("/api/batches?league=Standard")[1]["batches"][0]["name"])
+        self.assertEqual(name(), ("<b>이름</b>",) * 2)
+        combos = self.get("/api/options?league=Standard")[1]["combos"]
+        self.assertIn("<b>이름</b>", [n for c in combos for n in c["batch_names"]])
+        self.assertEqual(self.get("/api/unknown?league=Standard")[1]["batch_names"].get("1", "<b>이름</b>"), "<b>이름</b>")
+        self.assertEqual(self.edit({"op": "batch.name", "batch": 1, "name": "가\n나"})[0], 409)
+        self.assertEqual(self.edit({"op": "undo", "edit": res["edit"]})[0], 200)
+        self.assertEqual(name(), (None, None))
+
     def test_refused_edit_is_409_with_message(self):
         status, res = self.edit({"op": "batch.delete", "batch": 2})       # 기록 중인 묶음
         self.assertEqual(status, 409)

@@ -132,6 +132,8 @@ class MenuView(unittest.TestCase):
         self.assertIsNone(view.menu_refusal("stats", {"recording": False, "in_map": False}))
         self.assertIsNone(view.menu_refusal("stats", None))      # 상태를 아직 모름
         self.assertIsNone(view.menu_refusal("settings", {"recording": True, "in_map": True}))
+        self.assertIsNotNone(view.menu_refusal("glyphs", {"in_map": True}))
+        self.assertIsNone(view.menu_refusal("glyphs", {"in_map": False}))
 
     def test_labels(self):
         self.assertEqual(view.menu_label("stats", False), "통계")

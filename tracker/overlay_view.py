@@ -76,6 +76,8 @@ class Popup:
     small: str = None       # 단추 아래의 작은 글
     keys: list = field(default_factory=list)    # 사용법: [(키, 언제, 무엇에 대고)]. 큰 키 표시로 그린다
     more: list = field(default_factory=list)    # 사용법: [자세히]를 누르면 보이는 [(이름, 짧은 설명)]
+    head: str = ""          # 제목 아래의 굵은 줄(이번 판의 값)
+    extra: list = field(default_factory=list)   # 눌러도 창을 답한 것으로 치지 않는 단추(숫자 알려 주기)
 
 
 def registration_popup(event, seconds):
@@ -297,6 +299,8 @@ def menu_refusal(name, status):
         return "경로석 맵 안입니다. 통계는 캡처 분석과 시세 받기로 무거우니 맵을 나온 뒤 누르세요."
     if name == "grid" and status and status.get("in_map"):
         return "경로석 맵 안입니다. 게임을 가리는 창이 뜨니, 맵을 나온 뒤 인벤토리를 연 채 누르세요."
+    if name == "glyphs" and status and status.get("in_map"):
+        return "경로석 맵 안입니다. 맵을 나온 뒤 누르세요."
     return None
 
 
@@ -308,10 +312,13 @@ MENU_TEXT = {
     ("grid", "started"): ("칸 정하기 창을 엽니다. 초록 선이 인벤토리 칸과 맞으면 [저장]을 누르세요.", "gold"),
     ("grid", "busy"): ("칸 정하기 창이 이미 열려 있습니다.", "warn"),
     ("settings", "busy"): ("설정 창이 이미 열려 있습니다.", "warn"),
+    ("glyphs", "started"): ("통계 창에 숫자 알려 주기 화면을 여는 중입니다.", "gold"),
+    ("glyphs", "busy"): ("숫자 알려 주기 화면을 이미 여는 중입니다.", "warn"),
+    ("glyphs", "done"): ("숫자 알려 주기 화면을 열었습니다. 보이는 숫자를 몇 칸만 알려 주면 바로 계산합니다.", "good"),
 }
 
 
-TITLES = dict(MENU, update="아이템 데이터")     # update: watch가 필요할 때 띄우는 아이템 데이터 받기
+TITLES = dict(MENU, update="아이템 데이터", glyphs="숫자 알려 주기")     # update: watch가 필요할 때 띄우는 아이템 데이터 받기
 
 
 def update_deferred_text(reason):
@@ -513,17 +520,28 @@ def head(status):
     return ("기록 중", COLORS["good"]) if status["recording"] else ("기록 꺼짐", COLORS["off"])
 
 
-def sub_line(status):
+def sub_line(status, fits=lambda text: len(text) <= 36):
     """머리줄 아래의 작은 글 한 줄. 판 수는 방금 돈 판까지 센다: 맵 안 "4판째", 나와서 캡처하기 전 "4판(캡처 전)", 캡처하면 "4판".
     죽어서 돌아온 판과 이제 캡처할 수 없는 판(켜기 전에 끝남)은 기록에 들지 않으므로 세지 않는다.
-    기록이 꺼져 있으면 빈 글(줄을 숨긴다)."""
+    기록이 꺼져 있으면 빈 글(줄을 숨긴다). 묶음에 이름이 있으면 앞에 붙인다. 한 줄에 안 들어가면(fits(글)) 번호를 빼고, 그래도 넘치면
+    이름을 줄인다(판 수와 서판 수는 늘 보이게)."""
     if not status["recording"]:
         return ""
     last = status.get("last_run")
     running = status["in_map"] and last and last["status"] == "active"
     waiting = capture_due(status) and not last["captures"]
     runs = f"{status['runs'] + 1}판" + ("째" if running else "(캡처 전)") if running or waiting else f"{status['runs']}판"
-    return f"묶음 {status['batch_id']} · {runs} · 서판 {status['tablets']}장"
+    number, rest = f"묶음 {status['batch_id']}", f" · {runs} · 서판 {status['tablets']}장"
+    name = status.get("batch_name")
+    if not name:
+        return number + rest
+    if fits(f"{name} · {number}{rest}"):
+        return f"{name} · {number}{rest}"
+    if fits(name + rest):
+        return name + rest
+    while len(name) > 1 and not fits(f"{name}…{rest}"):
+        name = name[:-1].rstrip()
+    return f"{name}…{rest}"
 
 
 def details(status):

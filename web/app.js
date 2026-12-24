@@ -302,6 +302,10 @@
 
   // ---- 공통 조각
 
+  // 묶음을 가리키는 글 한 줄(글로만 쓰는 곳: 읽는 이름, 창 제목, 링크)과, 이름은 크게 번호는 작게 넣는 조각
+  const batchLabel = (b) => window.TrackerAPI.batchLabel(b.id, b.name);
+  const batchTitle = (b) => (b.name ? [h("span", { class: "bname", title: b.name, text: b.name }), " ", h("span", { class: "bnum", text: `묶음 ${b.id}` })] : [`묶음 ${b.id}`]);
+
   function statusPill(batch) {
     if (batch.status === "open") return h("span", { class: "tag open" }, h("span", { class: "dot", "aria-hidden": "true" }), "기록 중");
     if (batch.status === "unanalyzed") return h("span", { class: "tag warn", title: "아직 분석 안 된 판이 있는 묶음", text: "분석 안 된 판 있음" });
@@ -482,10 +486,10 @@
       unanalyzed += b.unanalyzed_runs;
     }
     const marks = (leagues && leagues.marks) || {};
-    const missing = (marks.missing || []).length > 0;     // 글자 모양이 없어 분석을 미룬 칸 크기가 있다
+    const missing = (marks.missing || []).length > 0;     // 숫자를 익히지 않아 분석을 미룬 칸 크기가 있다
     const jobs = [];
     if (unknown) jobs.push(`${UNKNOWN} ${fmtInt(unknown)}칸`);
-    if (unanalyzed || missing) jobs.push(unanalyzed ? `아직 분석 안 된 판 ${fmtInt(unanalyzed)}판` : "글자 모양 익히기");
+    if (unanalyzed || missing) jobs.push(unanalyzed ? `아직 분석 안 된 판 ${fmtInt(unanalyzed)}판` : TEACH);
     return { unknown, locked, unanalyzed, missing, jobs };
   }
 
@@ -525,7 +529,7 @@
   // 막대에 마우스를 올리거나 초점이 갔을 때의 설명
   function batchTip(b) {
     const row = (k, v, cls) => [h("dt", { text: k }), h("dd", { class: cls || "num", text: v })];
-    return [h("div", { class: "tip-title", text: `묶음 ${b.id}${b.status === "open" ? " · 기록 중" : ""}` }),
+    return [h("div", { class: "tip-title", text: `${batchLabel(b)}${b.status === "open" ? " · 기록 중" : ""}` }),
       h("dl", null, row("시간당", `${fmtDiv(b.divine_per_hour)} div`), row("판", `${b.run_count}판`), row("맵 시간", fmtSpan(b.seconds)),
         row("서판", tabletSummary(b) || "없음", "tip-text"),
         b.unanalyzed_runs ? row("분석 안 된 판", `${b.unanalyzed_runs}판(뺌)`, "tip-warn") : null)];
@@ -564,9 +568,9 @@
         bar.style.setProperty("height", `${height}px`);
         const top = h("span", { class: "flow-v num" }, dense ? (mark && v !== null && !crowded(i) ? [h("span", { class: "flow-rank", text: mark }), fmtDiv(v)] : null)
           : v === null ? "-" : fmtDiv(v));
-        const name = !dense ? `묶음 ${b.id}` : i === last || (i % every === 0 && last - i >= every / 2) ? String(b.id) : "";
+        const name = !dense ? (b.name ? h("span", { class: "flow-name", text: b.name }) : `묶음 ${b.id}`) : i === last || (i % every === 0 && last - i >= every / 2) ? String(b.id) : "";
         plot.append(goLink({ class: `flow-col ${open ? "is-open" : ""} ${rankClass[rank] || ""} ${i === 0 ? "at-start" : i === last ? "at-end" : ""}`.replace(/ +/g, " ").trim(), href: `#/batch/${b.id}`, "data-batch": String(b.id),
-          "aria-label": `묶음 ${b.id}${words ? `(${words})` : ""}, 시간당 ${v === null ? "값 없음" : `${fmtDiv(v)} div`}, ${b.run_count}판` },
+          "aria-label": `${batchLabel(b)}${words ? `(${words})` : ""}, 시간당 ${v === null ? "값 없음" : `${fmtDiv(v)} div`}, ${b.run_count}판` },
         h("span", { class: "flow-area" }, top, bar),
         h("span", { class: "flow-x" }, name, !dense && words ? h("span", { class: "flow-rank", text: words }) : null)));
       });
@@ -603,7 +607,7 @@
     const card = h("section", { class: `card ${cls}` }, h("h3", { text: title }));
     if (!b) { card.append(h("p", { class: "muted", text: none })); return card; }
     card.append(goLink({ class: "best-link", href: `#/batch/${b.id}` },
-      h("span", { class: "best-name" }, h("b", { text: `묶음 ${b.id}` }), b.status === "open" ? statusPill(b) : null),
+      h("span", { class: "best-name" }, h("b", null, batchTitle(b)), b.status === "open" ? statusPill(b) : null),
       h("span", { class: "best-val" }, h("b", { class: "num", text: fmtDiv(b.divine_per_hour) }), h("span", { class: "muted", text: " div/시간 " }), vsAvg(b.divine_per_hour, f.avg))),
     h("p", { class: "sub", text: `${b.run_count}판 · 판당 ${fmtSpan(b.seconds / b.run_count)} · ${tabletSummary(b) ? `서판: ${tabletSummary(b)}` : "서판 없음"}${b.status === "open" ? " · 기록 중이라 바뀔 수 있음" : ""}` }));
     return card;
@@ -644,7 +648,7 @@
       d.jobs.length ? [h("ul", { class: "plain" },
         d.unknown ? row(UNKNOWN, `${fmtInt(d.unknown)}칸`, viewHref("unknown", league)) : null,
         d.unanalyzed ? row("아직 분석 안 된 판", `${fmtInt(d.unanalyzed)}판`, viewHref("todo", league)) : null,
-        d.missing ? row("글자 모양 익히기", "하러 가기", "#/glyphs") : null),
+        d.missing ? row(TEACH, "하러 가기", "#/glyphs") : null),
       h("p", { class: "sub", text: "정리하면 가치 계산이 더 정확해집니다." })] : h("p", { class: "muted", text: "남은 일이 없습니다." }));
   }
 
@@ -655,8 +659,9 @@
     renderTop("home", list.league, list);
     window.TrackerAPI.title(`요약 · ${leagueLabel(list.league)}`);
     const title = h("h2", { class: "sr", tabindex: "-1", text: `${leagueLabel(list.league)} 요약` });
+    const learn = learnCard(leagues.marks);
     if (!list.batches.length) {
-      $main.replaceChildren(title, emptyRecords());
+      $main.replaceChildren(title, ...learn, emptyRecords());
       decorate("home", null);
       return;
     }
@@ -667,12 +672,12 @@
       f.priced ? h("p", { class: "big num" }, fmtDiv(t.perHour), h("small", { text: " div / 시간" })) : h("p", { class: "big is-none", text: "시세 없음" }),
       f.priced && t.chaosPerHour !== null ? h("p", { class: "sub num", text: `카오스로 ${fmtChaos(t.chaosPerHour)}` }) : null,
       h("p", { class: "sub num", text: `묶음 ${fmtInt(list.batches.length)}개 · 판 ${fmtInt(t.runs)}개 · 맵 안 ${fmtSpan(t.seconds)}` }),
-      f.priced && recent ? h("p", { class: "sub recent" }, "최근 ", goLink({ class: "link", href: `#/batch/${recent.id}`, text: `묶음 ${recent.id}` }), " ",
+      f.priced && recent ? h("p", { class: "sub recent" }, "최근 ", goLink({ class: "link", href: `#/batch/${recent.id}`, text: batchLabel(recent) }), " ",
         h("b", { class: "num", text: fmtDiv(recent.divine_per_hour) }), " ", vsAvg(recent.divine_per_hour, t.perHour, true)) : null);
     const same = isAlone(f);
     const flow = flowChart(list.batches, f);
     const none = f.priced ? "아직 가치를 낼 수 있는 묶음이 없습니다." : "시세가 없어 비교할 수 없습니다.";
-    $main.replaceChildren(title, h("div", { class: "grid g-home" }, main, flow),
+    $main.replaceChildren(title, ...learn, h("div", { class: "grid g-home" }, main, flow),
       h("div", { class: "grid g2" }, bestCard("가장 잘 나온 묶음", f.best, f, "is-best", none),
         bestCard("가장 안 나온 묶음", same ? null : f.worst, f, "is-worst", same ? "견줄 다른 묶음이 없습니다." : none)),
       h("div", { class: "grid g3" }, optionCards(list.league, token), todoCard(list, list.league)));
@@ -680,15 +685,28 @@
     decorate("home", null);
   }
 
+  const TEACH = "숫자 알려 주기";       // 화면 #/glyphs의 이름
+  // 숫자를 익히지 않아 미뤄 둔 캡처가 있거나, 아직 못 익힌 숫자가 캡처에 나왔으면 요약의 맨 위, 다른 수치보다 먼저 크게 알린다(사용자 결정 2026-12-24)
+  const deferred = (marks) => (marks && marks.missing && marks.missing.length && marks.waiting) || 0;
+  function learnCard(marks) {
+    const waiting = deferred(marks), more = !waiting && marks && marks.more;
+    if (!waiting && !more) return [];
+    return [h("section", { class: "card learn-card", "aria-labelledby": "learn-title" },
+      h("h3", { id: "learn-title", text: waiting ? `캡처 ${fmtInt(waiting)}장의 값이 아직 없습니다` : `숫자 ${more.digits.length}개만 더 알려 주세요` }),
+      h("p", { text: waiting ? "아이템이 몇 개인지 읽으려면 숫자가 어떻게 생겼는지 한 번만 알려 주셔야 합니다. 1~2분이면 끝나고, 끝나면 바로 계산합니다."
+        : `아직 모르는 숫자(${more.digits.join(", ")})가 든 것 같은 칸이 캡처에 나왔습니다. 알려 주시면 '모름'이던 칸을 다시 읽습니다.` }),
+      h("a", { class: "btn btn-primary", href: "#/glyphs", text: TEACH }))];
+  }
+
   const emptyRecords = () => emptyState("이 리그에는 기록된 묶음이 없습니다.",
     "게임에서 서판이나 경로석에 마우스를 올리고 F4를 두 번 누르거나 Ctrl+F3을 누르면 기록이 시작됩니다. 맵을 돌고 나와 F3으로 보상을 캡처하면 판이 묶음으로 기록됩니다. 통계를 다시 열면 여기에 보입니다. 다른 리그의 기록은 오른쪽 위의 리그 고르기에서 볼 수 있습니다.");
 
   // ---- 기록: 왼쪽 묶음 목록, 오른쪽 고른 묶음(핵심 수치, 서판, 판 표, 고른 판에서 얻은 것)
 
-  // 묶음 찾기: 번호, 서판 이름·옵션, 경로석 등급으로
+  // 묶음 찾기: 이름, 번호, 서판 이름·옵션, 경로석 등급으로
   function haystack(b, masters) {
     const mods = (b.tablet_list || []).flatMap((t) => [t.name, t.item_name, t.type, ...(t.mods || [])]);
-    return [`묶음 ${b.id}`, String(b.id), tabletSummary(b) || "서판 없음", waystoneRange(b.waystones) || "", masterSummary(masters, b), b.tablets || "", ...mods]
+    return [b.name, `묶음 ${b.id}`, String(b.id), tabletSummary(b) || "서판 없음", waystoneRange(b.waystones) || "", masterSummary(masters, b), b.tablets || "", ...mods]
       .filter(Boolean).join("\n").toLowerCase();
   }
 
@@ -733,7 +751,7 @@
     if (b.status === "unanalyzed") tags.push(statusPill(b));
     const card = h("li", { class: `bcard${b.status === "open" ? " is-open" : ""}`, "data-batch": String(b.id) },
       goLink({ class: "bcard-link", href: `#/batch/${b.id}` },
-        h("span", { class: "bcard-row" }, h("span", { class: "bcard-name" }, h("b", { text: `묶음 ${b.id}` }), tags),
+        h("span", { class: "bcard-row" }, h("span", { class: "bcard-name" }, h("b", null, batchTitle(b)), tags),
           h("span", { class: "bcard-val num", title: f.priced && b.divine_per_hour !== null ? `시간당 ${fmtDiv(b.divine_per_hour)} div · ${fmtChaos(b.chaos_per_hour)} 카오스` : null },
             h("span", { class: "sr", text: "시간당 " }), f.priced ? fmtDiv(b.divine_per_hour) : "-")),
         h("span", { class: "bcard-row sub" }, h("span", { text: `${b.run_count}판 · ${n ? `서판 ${n}장` : b.tablets ? "서판 원문만" : "서판 없음"}` }),
@@ -759,7 +777,7 @@
       el.addEventListener("change", () => { filter[name] = el.value; changed(); });
       return h("label", { class: "field" }, h("span", { class: "field-label", text: label }), el);
     };
-    const search = h("input", { type: "search", id: "batch-search", class: "search", value: filter.q, placeholder: "묶음 번호, 서판 이름·옵션 찾기",
+    const search = h("input", { type: "search", id: "batch-search", class: "search", value: filter.q, placeholder: "묶음 이름·번호, 서판 찾기",
       "aria-label": "묶음 찾기", title: "키보드의 / 를 누르면 이 칸으로", autocomplete: "off", spellcheck: "false" });
     const reset = h("button", { type: "button", class: "btn btn-small", text: "조건 지우기" });
     const filters = h("details", { class: "fold filters" }, h("summary", { text: "거르기·정렬" }),
@@ -870,7 +888,7 @@
     }
     me.batchId = batch.batch.id;
     me.runId = shownRun;
-    window.TrackerAPI.title(`묶음 ${batch.batch.id}${where.run ? ` 판 ${run.run.number}` : ""}`);
+    window.TrackerAPI.title(`${batchLabel(batch.batch)}${where.run ? ` 판 ${run.run.number}` : ""}`);
     if (!sameBatch) {
       me.batch = batch;
       me.allRuns = !!(old && old.batchId === me.batchId && old.allRuns);     // 고친 뒤 다시 그릴 때는 펼친 판 표 그대로
@@ -881,7 +899,7 @@
     if (!me.scroll.querySelector(`.bcard[data-batch="${me.batchId}"]`)) me.draw(); else me.mark();
     if (!stay && old && old.league === me.league && old.scroll) me.scroll.scrollTop = old.scrollTop || 0;
     showCard();
-    me.live.textContent = `묶음 ${me.batchId}${where.run ? `의 판 ${run.run.number}` : ""} 내용을 보입니다.`;
+    me.live.textContent = `${batchLabel(batch.batch)}${where.run ? `의 판 ${run.run.number}` : ""} 내용을 보입니다.`;
     showRecords.after = !stay && !where.run ? null : () => {
       // 이미 연 화면에서 골랐거나 판 주소로 왔으면 고른 것이 보이게 민다
       if (where.run) reveal(me.runBox, "nearest");
@@ -921,8 +939,9 @@
       ["경로석", waystoneRange(b.waystones) ? `${waystoneRange(b.waystones)} 등록` : "등록 안 됨"],
     ];
     const editable = !!(window.TrackerEdit && api.editing);
-    me.detail.replaceChildren(h("section", { class: "card", "aria-label": `묶음 ${b.id}` },
-      h("div", { class: "rec-head" }, h("h2", { tabindex: "-1", text: `묶음 ${b.id}` }),
+    const rename = editable && window.TrackerEdit.nameButton ? window.TrackerEdit.nameButton(b, editCtx()) : null;
+    me.detail.replaceChildren(h("section", { class: "card", "aria-label": batchLabel(b) },
+      h("div", { class: "rec-head" }, h("h2", { tabindex: "-1" }, batchTitle(b)), rename,
         masterTag(masterSummary(res.masters, b), "대가: 이 묶음의 판에 적힌 것. 섞였으면 대가별 판 수"), statusPill(b), sourceTag(b.source),
         h("span", { class: "rec-when num", text: periodText(b) })),
       h("div", { class: "figs" },
@@ -954,7 +973,7 @@
     const cols = runColumns(Math.max(0, ...runs.map((r) => r.divine || 0)), me.batch.prices.state !== "none", me.batch.masters);
     if (del) cols.push({ key: "row-edit", label: "", cls: "row-edit", cell: del });
     const table = (limit) => sortTable(`runs-${me.batchId}`, cols, runs, {
-      sortKey: "number", sortDir: "asc", caption: `묶음 ${me.batchId}의 판`, persist: "runs", limit, onSort: () => drawRuns(me),
+      sortKey: "number", sortDir: "asc", caption: `${batchLabel(me.batch.batch)}의 판`, persist: "runs", limit, onSort: () => drawRuns(me),
       pick: { key: (r) => r.id, href: (r) => `#/run/${r.id}`, isOn: (r) => r.id === me.runId },
       rowClass: (r) => (inTotals(r) ? null : "row-dim"),
     });
@@ -1339,10 +1358,10 @@
       + (d.locked ? ` 기록 중인 묶음의 ${fmtInt(d.locked)}칸은 기록을 끈 뒤에 정합니다.` : ""),
     button(viewHref("unknown", list.league), d.unknown ? "칸 정리하기 →" : "칸 화면 열기 →"));
     const runs = card("runs", "아직 분석 안 된 판", d.unanalyzed, d.missing
-      ? "글자 모양을 아직 익히지 않아 캡처를 읽지 못했습니다. 글자 모양을 한 번 익히고 통계를 다시 열면 풀립니다."
+      ? "아이템이 몇 개인지 아직 읽지 못해 계산을 미뤘습니다. 숫자를 한 번 알려 주면 바로 계산합니다."
       : d.unanalyzed ? "캡처를 아직 읽지 않은 판이라 수치에서 뺐습니다. 이 창을 닫고, 맵 밖에서 게임 위 오버레이를 펼쳐 [통계]를 다시 누르면 분석합니다." : "모든 판을 분석했습니다.",
-    d.missing ? button("#/glyphs", "글자 모양 익히기 →")
-      : h("p", { class: "sub" }, "해상도를 바꿨거나 개수를 자주 틀리면 ", goLink({ class: "link", href: "#/glyphs", text: "글자 모양 다시 익히기 →" })));
+    d.missing ? button("#/glyphs", `${TEACH} →`)
+      : h("p", { class: "sub" }, "해상도를 바꿨거나 개수를 자주 틀리면 ", goLink({ class: "link", href: "#/glyphs", text: "숫자 다시 알려 주기 →" })));
     const parts = [h("h2", { class: "sr", tabindex: "-1", text: "정리할 것" }), h("div", { class: "grid g2" }, cells, runs)];
     const recent = h("div");
     parts.push(h("section", { class: "card", "data-card": "edits" }, h("h3", { text: "최근에 고친 것" }), recent));
@@ -1359,19 +1378,18 @@
     const without = marks && marks.without && marks.without.length ? marks.without : null;   // '모양 없이 분석'을 고른 칸 크기
     $marksNote.hidden = !(missing || without) || !here;
     if ($marksNote.hidden) return;
-    const px = (cells) => cells.map((c) => `${c}px`).join(", ");
     const text = [];
     if (missing) {
-      text.push(`칸 ${px(missing)}의 개수·등급 표시를 읽을 글자 모양이 이 PC에 아직 없습니다.`
-        + (marks.waiting ? ` 캡처 ${fmtInt(marks.waiting)}장의 분석을 미뤘습니다.` : ""));
+      text.push("아이템이 몇 개인지 아직 읽지 못합니다. 숫자가 어떻게 생겼는지 한 번만 알려 주세요."
+        + (marks.waiting ? ` 캡처 ${fmtInt(marks.waiting)}장이 계산을 기다립니다.` : ""));
     }
     if (without) {
-      text.push(`칸 ${px(without)}은 글자 모양 없이 분석합니다(아이템 종류만, 개수·등급은 '모름').`
+      text.push("숫자를 읽지 않고 분석하는 중입니다(아이템 종류만, 개수·등급은 '모름')."
         + (marks.pending ? ` 캡처 ${fmtInt(marks.pending)}장은 다음에 통계를 열 때 분석합니다.` : "")
         + " 개수를 적기 전까지 그 판의 가치는 0이라 시간당 가치가 낮게 나옵니다.");
     }
     $marksNote.replaceChildren(text.join(" ") + " ",
-      h("a", { class: "btn btn-small", href: "#/glyphs", text: "글자 모양 익히기" }));
+      h("a", { class: "btn btn-small", href: "#/glyphs", text: TEACH }));
   }
 
   // ---- 길 찾기
@@ -1429,7 +1447,7 @@
       showLeague: (n) => { if (token === renderToken) { lg = n; if (leagues) renderLeagueSelect(n); refresh(); } },
       leagueLabel,
       todoLink: () => h("p", { class: "back" }, goLink({ class: "link", href: viewHref("todo", lg), text: "← 정리할 것" })),
-      forget: () => { leagues = null; forgetData(); },     // 다음 화면에서 리그 목록(과 글자 모양 상태)을 다시 받게
+      forget: () => { leagues = null; forgetData(); },     // 다음 화면에서 리그 목록(과 숫자를 익힌 상태)을 다시 받게
       fmt: { time: fmtTime, span: fmtSpan, div: fmtDiv, chaos: fmtChaos, int: fmtInt, unit: fmtUnit, stamp: fmtStamp, short: fmtShort, pct: fmtPct },
       parts: {
         sortTable, tile, emptyState, masterName,
@@ -1515,7 +1533,8 @@
     try {
       if (!leagues) leagues = await api.leagues();
       const where = parseRoute(hash);
-      renderMarksNote(leagues.marks, where.view === "home" || where.view === "todo");
+      // 요약에는 미뤄 둔 캡처가 있으면 큰 안내(learnCard)가 대신 있다
+      renderMarksNote(leagues.marks, where.view === "todo" || (where.view === "home" && !deferred(leagues.marks)));
       const league = where.league !== null && where.league !== undefined ? where.league : leagues.current;
       if (where.view === "records") await showRecords(Object.assign(where, { league }));
       else if (where.view === "ext") await showExt(where.name, where.league);
@@ -1554,7 +1573,7 @@
       return;
     }
     if (api.mode === "http") {
-      $foot.append(h("p", { class: "muted small", text: "이 화면은 이 PC 안에서만 열리는 편집 서버가 보여 줍니다. 열어 두면 새 판과 캡처가 저절로 나타납니다. 캡처 분석과 새 시세는 은신처에서 [통계]를 누를 때만 합니다." }));
+      $foot.append(h("p", { class: "muted small", text: "이 화면은 이 PC 안에서만 열리는 편집 서버가 보여 줍니다. 열어 두면 새 판과 캡처가 저절로 나타납니다. 캡처는 찍은 직후와 숫자를 알려 준 직후, [통계]를 누를 때 분석합니다. 새 시세는 은신처에서 [통계]를 누를 때만 받습니다." }));
       return;
     }
     if (api.mode !== "mock") return;

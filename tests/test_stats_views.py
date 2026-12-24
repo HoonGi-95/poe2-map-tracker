@@ -70,6 +70,21 @@ class StatsViews(unittest.TestCase):
             text = f.read()
         return json.loads(text[text.index(mark) + len(mark):].strip().rstrip(";"))
 
+    def test_batch_names(self):
+        """이름이 있으면 묶음을 가리키는 곳마다 이름과 번호. 이름은 글자로만 들어간다."""
+        n, name = self.out["names"], "<img src=x> 이름"
+        both = f"{name} · 묶음 {BID}"
+        self.assertEqual(n["bar"][0], name)
+        self.assertTrue(n["bar"][1].startswith(f"{both}, 시간당 "), n["bar"][1])
+        self.assertIn(name, n["home"])
+        self.assertEqual((n["h2"], n["small"], n["card"], n["other"]), (f"{name} 묶음 {BID}", f"묶음 {BID}", f"{name} 묶음 {BID}", "묶음 1"))
+        self.assertEqual(n["title"], f"{both} · 통계")
+        self.assertEqual((n["search"], n["rename"], n["renameOpen"]), ([BID], True, True))
+        self.assertIn(both, n["combos"])
+        self.assertIn(f"묶음 {OPEN_BID}, {both}", n["unknown"])
+        self.assertIn(f"{both} · 판 2", n["unknown"])
+        self.assertEqual(n["imgs"], 0)
+
     def test_map_names(self):
         """맵 칸은 이름(지역 ID는 풍선말로), 모르면 지역 ID. 손으로 추가한 판은 적은 글 그대로."""
         shown = self.out["maps"]        # 처음에는 앞의 몇 판만 보인다
@@ -99,6 +114,48 @@ class StatsViews(unittest.TestCase):
         self.assertIn(f"묶음 {ranked[-1]['id']}", o["best"])
         self.assertIn(f"묶음 {ranked[0]['id']}", o["worst"])
         self.assertIn("시세", o["price"])
+
+    def test_waiting_captures_are_told_first(self):
+        o = self.out["learn"]
+        for name in ("waiting", "empty"):
+            self.assertIn("캡처 7장의 값이 아직 없습니다", o[name]["card"], name)
+            self.assertIn("숫자 알려 주기", o[name]["card"])
+            self.assertEqual((o[name]["place"], o[name]["href"], o[name]["note"]), (1, "#/glyphs", False))     # 숨은 제목 바로 다음
+            self.assertEqual((o[name]["todoCard"], o[name]["todoNote"]), (False, True))
+        self.assertIn("숫자 2개만 더 알려 주세요", o["more"]["card"])      # 못 익힌 숫자가 캡처에 나왔다
+        self.assertIn("8, 9", o["more"]["card"])
+        for name in ("waiting", "more"):          # 묶음 이름도 같은 화면에 그대로
+            self.assertRegex(o[name]["best"], r"지어낸 이름 (\d+) 묶음 \1")
+        self.assertEqual((o["nothing"]["card"], o["nothing"]["note"]), (None, True))     # 미룬 것이 없으면 전처럼 작은 줄
+        self.assertEqual((o["made"]["card"], o["made"]["note"]), (None, False))
+
+    def test_teaching_digits_from_start_to_the_result(self):
+        """[숫자 알려 주기]: 첫 화면, 한 칸씩, 되묻기, 끝. 모르는 모양이 많은 칸부터 묻고 0~9를 두 칸씩 보면 멈춘다."""
+        t = self.out["teach"]
+        self.assertIn("처음 한 번만", t["intro"])
+        self.assertIn("칸 왼쪽 위에 찍힌 숫자가 어떻게 생겼는지 한 번만 알려 주세요", t["intro"])
+        self.assertIn("캡처 7장이 계산을 기다리고 있습니다", t["intro"])
+        self.assertTrue(t["frame"])
+        for word in ("px", "기준 모양", "견본", "로마"):
+            self.assertNotIn(word, t["intro"] + t["ask"] + t["doubt"] + t["done"])
+        self.assertIn("px", t["details"])
+        self.assertIn("값이 0으로 나옵니다", t["details"])
+        self.assertIn("노란 테두리 안의 숫자는?", t["ask"])
+        self.assertIn("1번째 칸", t["ask"])
+        self.assertEqual(t["firstAsked"], "1023")                   # 모양이 가장 많은 칸부터
+        self.assertEqual(t["known"], ["0", "1", "2", "3"])
+        self.assertIn("4, 5, 6, 7, 8, 9가 남았습니다", t["second"])
+        self.assertIn("보이는 숫자만", t["badInput"])
+        self.assertEqual(t["back"], "1023")                         # 이전 칸은 친 것을 그대로 보인다
+        self.assertEqual(t["asked"], 5)         # 셋이면 0~9가 다 나오고, 한 번만 나온 숫자를 볼 두 칸을 더. "1"은 묻지 않는다
+        self.assertIn("4567이라고 치셨는데 4587처럼 보입니다. 맞게 치셨나요?", t["doubt"])
+        self.assertEqual(t["buttons"], ["4567이 맞아요", "고칠게요"])
+        self.assertEqual([[a["count"], a["sure"]] for a in t["posts"][1]["answers"]], [["1023", False], ["4567", True], ["89", False], ["12", False], ["4", False]])
+        self.assertIn("다 됐습니다. 캡처 7장을 계산했습니다.", t["done"])
+        self.assertIn("8, 9는 캡처에 아직 나오지 않았습니다", t["done"])
+        self.assertEqual(t["see"], ["#/", True])
+        self.assertIn("은신처에서 [통계]를 누르면 계산합니다", t["inMap"])
+        self.assertEqual([a["count"] for a in t["early"]], ["1023"])         # [여기까지만 하고 계산하기]
 
     def test_best_is_never_below_average(self):
         """최고·최저는 평균에 들어간 묶음 중에서 고른다. 기록 중인 묶음도."""
@@ -143,7 +200,7 @@ class StatsViews(unittest.TestCase):
     def test_unanalyzed_card_says_what_to_do(self):
         card, = [t for t in self.out["todoStatic"] if t.startswith("아직 분석 안 된 판")]
         self.assertIn("[통계]를 다시 누르면 분석합니다", card)
-        self.assertNotIn("글자 모양 보기", card)
+        self.assertNotIn("숫자 알려 주기", card)
 
     def test_pick_batch_and_run_in_one_page(self):
         o = self.out
@@ -195,7 +252,7 @@ class StatsViews(unittest.TestCase):
         self.assertEqual({r[h][0] for h in ("#/options", "#/options/Standard")}, {"옵션 비교"})
         self.assertEqual({r[h][0].rstrip("1") for h in ("#/unknown", "#/unknown/Standard", "#/glyphs", "#/todo")}, {"정리할 것"})
         self.assertEqual(r["#/unknown"][1], "알아보지 못한 칸")
-        self.assertEqual(r["#/glyphs"][1], "글자 모양 익히기")
+        self.assertEqual(r["#/glyphs"][1], "숫자 알려 주기")
         self.assertEqual(r["#/records"], ["기록", f"묶음 {OPEN_BID}", OPEN_BID])          # 가장 최근 묶음
         self.assertEqual(r["#/records/Standard"], r["#/records"])
         self.assertEqual(r[f"#/batch/{OPEN_BID}"][2], OPEN_BID)

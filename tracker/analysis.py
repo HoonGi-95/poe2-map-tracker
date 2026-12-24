@@ -1,7 +1,7 @@
 """저장해 둔 캡처 이미지에서 보상을 읽는다(분석).
 
-캡처할 때는 이미지만 저장하고, 분석은 stats 명령으로 나중에 한다. 맵핑 중에 무거운 인식을
-돌리지 않기 위해서다. 분석은 저장된 파일만 읽고 화면을 다시 캡처하지 않는다.
+캡처할 때는 이미지만 저장하고, 분석은 따로 띄운 프로세스가 한다: 캡처 직후 은신처에서 analyze-capture(capturevalue.py),
+못 한 것은 stats. 맵핑 중에 무거운 인식을 돌리지 않기 위해서다. 분석은 저장된 파일만 읽고 화면을 다시 캡처하지 않는다.
 경로석·서판·주얼로 알아본 칸은 보상에도 모름 칸에도 넣지 않고 뺀 칸으로만 남긴다(captures.excluded, 사용자 결정 2026-12-22, 23).
 여러 칸짜리 아이템(장비)도 직사각형 하나로 찾아 같은 곳에 남긴다(large.py).
 같은 캡처를 다시 분석하면 그 캡처의 보상을 새 결과로 바꾼다(가격은 묶음의 시세표에 있으므로 그대로다).
@@ -9,12 +9,12 @@
 import json
 import os
 
-from . import large
+from . import large, marks_files
 from .capture import LocalGrid
 from .inventory import excluded_cells, to_records
 from .png import read_png
 from .report import excluded_text, kind_names
-from .store import ICON_KINDS, excluded_kinds
+from .store import ICON_KINDS, count_unknown, excluded_kinds
 
 RETAKEN = "[분석] 캡처 #{cid}은(는) 그 사이 다시 찍거나 버려서 건너뜁니다. 다시 찍은 것은 다음에 통계를 열 때 분석합니다."
 
@@ -23,12 +23,16 @@ def grid_from(g):
     return LocalGrid(g["x"], g["y"], g["pitch"], g["cols"], g["rows"], g.get("left", 0), g.get("top", 0))
 
 
-def analyze(store, captures, image_dir, load_recognizer, now, log=print):
+def analyze(store, captures, image_dir, load_recognizer, now, log=print, stop=None):
     """captures: store.captures()의 결과. load_recognizer(grid) -> inventory.Recognizer.
+    stop(): 참이면 다음 캡처부터 하지 않는다(맵에 들어감).
     (분석한 캡처 수, 모름 칸 수 합)."""
     recognizers = {}
     done = unknown = 0
+    more = {}           # {기준 모양의 칸 크기: 아직 익히지 않은 숫자가 있어 보인 칸들}
     for n, (cid, image, g) in enumerate(captures, 1):
+        if stop and stop():
+            break
         # 분석하는 동안에도 watch가 같은 캡처를 다시 찍을 수 있다. watch는 파일을 먼저 바꾸고 DB를 고치므로, taken_at을
         # 파일보다 먼저 읽어 두면 옛 그림의 결과도 새 그림의 결과도 틀린 채 남지 않는다: 저장할 때 taken_at이 다르면 쓰지
         # 않고, 아직 같으면 뒤따르는 save_capture가 지운다
@@ -55,9 +59,97 @@ def analyze(store, captures, image_dir, load_recognizer, now, log=print):
             continue
         unknown += missed
         done += 1
+        if rec.count_layout is not None:        # 익히지 않은 숫자가 있을 때만
+            _note_unlearned(more, rec, rows, grid, cid, [(c.row, c.col) for c in read if c.count is None and not c.excluded])
         log(f"[분석] {n}/{len(captures)} 캡처 #{cid}: 아이템 {len(cells) - missed}칸, 모름 {missed}칸"
             + (f", {excluded_text(excluded_kinds([json.dumps(out)]))}" if out else ""))
+    for cell, cells in more.items():
+        marks_files.note_more(cell, cells)
     return done, unknown
+
+
+def _note_unlearned(more, rec, rows, grid, cid, cells):
+    """개수를 모르는 cells 가운데 기준 모양에 없는 숫자가 있어 보이는 칸을 more에 더한다(숫자가 다 있으면 보지 않는다)."""
+    if rec.count_layout is None:
+        return
+    from . import marks_learn
+    found = [(cid, row, col) for row, col in cells
+             if marks_learn.unlearned(rows, *grid.origin(col, row), rec.count_layout, rec.reader)]
+    if found:
+        more.setdefault(rec.reader.profile_cell, []).extend(found)
+
+
+def reread(store, image_dir, load_recognizer, made_at, now, log=print, stop=None):
+    """기준 모양을 만들기 전에 분석한 캡처에서 모름 칸(아이템이나 개수)만 한 번 다시 읽어, 새로 알게 된 것을 채운다.
+    사용자의 편집이 살아 있는 칸과 이미 아는 칸은 건드리지 않는다(고쳤다가 되돌린 모름 칸은 다시 읽는다). 채우지 못한 칸은 모름 그대로다.
+    made_at(칸 크기) -> 지금 쓰는 기준 모양을 만든 때(이 PC에서 만든 것이 없으면 None). 다시 본 캡처는 분석한 때(analyzed_at)를
+    now로 적어 두 번 보지 않는다. (다시 본 캡처 수, 채운 칸 수)."""
+    from . import vision
+    from .marks import pick_item
+
+    edited, todo = store._edited_rewards(live=True), {}
+    for wid, cid, row, col, dx, dy, item in store.db.execute(
+            "SELECT w.id, w.capture_id, w.row, w.col, w.dx, w.dy, w.item_id FROM rewards w JOIN captures c ON c.id = w.capture_id"
+            " JOIN runs r ON r.id = c.run_id WHERE r.status = 'completed' AND c.source IS NULL AND c.analyzed_at IS NOT NULL"
+            " AND w.source IS NULL AND w.row >= 0 AND (w.item_id IS NULL OR w.count IS NULL)"):
+        if wid not in edited:
+            todo.setdefault(cid, {})[row, col] = (wid, item)
+    recognizers, more, done, filled = {}, {}, 0, 0
+    for cid, cells in sorted(todo.items()):
+        taken, image, g = store.capture_source(cid)
+        grid = grid_from(g)
+        made = made_at(grid.cell)
+        before = store.db.execute("SELECT analyzed_at FROM captures WHERE id=?", (cid,)).fetchone()[0]
+        if not made or before >= made:
+            continue
+        if stop and stop():
+            break
+        try:
+            _, _, rows = read_png(os.path.join(image_dir, image))
+        except Exception:       # 없거나 깨진 파일. 그대로 둔다
+            continue
+        if grid.cell not in recognizers:
+            recognizers[grid.cell] = load_recognizer(grid)
+        rec = recognizers[grid.cell]
+        found = {}
+        nameless = {at for at, (_, item) in cells.items() if item is None}
+        shifts = store.db.execute("SELECT dx, dy FROM rewards WHERE capture_id=? AND source IS NULL AND item_id IS NOT NULL"
+                                  " AND row >= 0", (cid,)).fetchall()
+        for row, col, match in vision.scan(rows, grid, rec.matcher, 0, nameless, shifts) if nameless else ():
+            candidates = rec.names.get(match.key, []) if match.key else []
+            if candidates and match.key not in rec.excluded:
+                item = pick_item(candidates, rec.reader.mark(rows, *grid.origin(col, row)) if len(candidates) > 1 else None,
+                                 rec.rules, rec.reader.mark_letters)
+                if item:
+                    found[row, col] = item
+        unread = []
+        with store.db:
+            if not store.db.in_transaction:
+                store.db.execute("BEGIN IMMEDIATE")
+            if store.db.execute("SELECT 1 FROM captures WHERE id=? AND taken_at=?", (cid, taken)).fetchone() is None:
+                continue        # 그 사이 다시 찍거나 버렸다
+            for (row, col), (wid, _) in cells.items():
+                count = rec.reader.count(rows, *grid.origin(col, row))
+                item = found.get((row, col))
+                if count is None:
+                    unread.append((row, col))
+                got = 0
+                if item:
+                    got = store.db.execute(
+                        "UPDATE rewards SET item_id=?, category=?, name=?, guess=NULL WHERE id=? AND source IS NULL AND item_id IS NULL",
+                        (item["id"], item["category"], item["ko"], wid)).rowcount
+                if count is not None:
+                    got += store.db.execute("UPDATE rewards SET count=? WHERE id=? AND source IS NULL AND count IS NULL",
+                                            (count, wid)).rowcount
+                filled += bool(got)
+            store.db.execute("UPDATE captures SET analyzed_at=?, unknown=? WHERE id=?", (now, count_unknown(store.db, cid), cid))
+        done += 1
+        _note_unlearned(more, rec, rows, grid, cid, unread)
+    for cell, cells in more.items():
+        marks_files.note_more(cell, cells)
+    if done:
+        log(f"숫자를 익히기 전에 분석한 캡처 {done}개의 모름 칸을 다시 읽어 {filled}칸을 채웠습니다.")
+    return done, filled
 
 
 def recheck(store, image_dir, load_matcher, log=print, kinds=ICON_KINDS):

@@ -407,7 +407,7 @@
     }
     const priced = res.priced;
     const cols = [
-      { key: "label", label: "서판 조합", cls: "opt-name", value: (c) => c.label, cell: (c) => h("span", { title: `묶음 ${c.batch_ids.join(", ")}` }, c.label,
+      { key: "label", label: "서판 조합", cls: "opt-name", value: (c) => c.label, cell: (c) => h("span", { title: c.batch_ids.map((id, i) => window.TrackerAPI.batchLabel(id, (c.batch_names || [])[i])).join(", ") }, c.label,
         c.few ? h("span", { class: "tag", text: "판이 적음" }) : null) },
       { key: "spr", label: "판당 시간", num: true, value: (c) => c.seconds_per_run, cell: (c) => ui.fmtSpan(c.seconds_per_run) },
       priced ? { key: "dph", label: "시간당 가치", num: true, value: (c) => c.divine_per_hour, cell: (c) => h("span", null, ui.fmtDiv(c.divine_per_hour), unit(h)) } : null,

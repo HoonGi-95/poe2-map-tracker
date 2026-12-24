@@ -22,6 +22,7 @@ from tracker.store import Store
 
 class FakeRecognizer:
     """그림의 첫 바이트를 개수로 '알아본다'. 어느 그림을 분석했는지 결과로 알 수 있다."""
+    count_layout = None         # 숫자를 다 익힌 기준 모양
     names, excluded, judged = {}, {}, ()
 
     def __init__(self, during=lambda: None):

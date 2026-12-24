@@ -147,8 +147,8 @@ class Builder:
 
     def batches(self):
         """묶음 목록(작은 행). DB 커서를 그대로 돌려주지 않고 묶음 머리만 읽는다."""
-        return [dict(zip(("id", "league", "started_at", "closed_at", "source"), row)) for row in self.db.execute(
-            "SELECT id, league, started_at, closed_at, source FROM batches ORDER BY id")]
+        return [dict(zip(("id", "league", "started_at", "closed_at", "source", "name"), row)) for row in self.db.execute(
+            "SELECT id, league, started_at, closed_at, source, name FROM batches ORDER BY id")]
 
     def run_ids_by_batch(self):
         """{묶음 id: [판 id(묶음 안의 순서)]}를 묶음 순서대로 하나씩 내준다. 판 번호만 한 번 훑는다(묶음마다 runs 표를
@@ -291,7 +291,7 @@ class Builder:
         per_hour = lambda v: v / (seconds / 3600) if v is not None and seconds else None
         unanalyzed = sum(1 for r in runs if r["status"] == COMPLETED and not r["analyzed"])
         return {
-            "id": batch["id"], "league": batch["league"], "started_at": batch["started_at"],
+            "id": batch["id"], "name": batch.get("name"), "league": batch["league"], "started_at": batch["started_at"],
             "closed_at": batch["closed_at"], "source": batch.get("source"),
             "status": "open" if batch["closed_at"] is None else "unanalyzed" if unanalyzed else "done",
             "run_count": len(counted), "skipped_count": sum(1 for r in runs if r["status"] == SKIPPED),

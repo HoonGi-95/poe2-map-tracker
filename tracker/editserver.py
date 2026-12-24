@@ -8,7 +8,7 @@
   - GET이 아닌 요청: Origin이 자기 출처이거나(없으면 Sec-Fetch-Site: same-origin), X-Tracker-Token이 켤 때마다 바뀌는
     토큰과 같아야 한다. 아니면 403. 토큰은 index.html의 <meta>에만 심는다(다른 사이트는 HTML을 읽지 못한다).
   - CORS 헤더를 붙이지 않는다. 화면은 다른 사이트의 틀(frame) 안에 들어가지 않는다(frame-ancestors 'none').
-- [글자 모양](docs/recognition.md "기준 모양 만들기"): GET /api/marks(상태), /api/marks/cells(답할 칸 후보),
+- [숫자 알려 주기](docs/recognition.md "기준 모양 만들기"): GET /api/marks(상태), /api/marks/cells(물어볼 칸), /api/marks/work(계산 진행),
   POST /api/marks/make(답으로 만들고 문제가 없으면 데이터 폴더 marks/에 저장), /api/marks/delete,
   /api/marks/without(그 칸 크기를 '모양 없이 분석'으로 고르거나 끔. settings.json에 남고 분석은 다음 stats가 한다).
   기록(DB)은 읽기만 한다.
@@ -57,6 +57,7 @@ MAX_PAGES = 50          # 기억하는 열린 화면 수
 REQUEST_TIMEOUT = 5.0
 OPS = {     # 화면이 보내는 op -> (Editor 메서드, 받는 값)
     "batch.add": ("batch_add", ("league", "started_at", "closed_at")),
+    "batch.name": ("batch_name", ("batch", "name")),            # 묶음 이름(None이나 빈 글이면 지움)
     "batch.delete": ("batch_delete", ("batch",)),
     "tablet.attach": ("tablet_attach", ("batch", "tablet", "text")),
     "tablet.detach": ("tablet_detach", ("tablet",)),
@@ -99,7 +100,7 @@ class Site:
     하나만 읽어 만든다."""
 
     def __init__(self, db, builder, generated_at, marks=None):
-        """marks: [글자 모양] 화면의 일(marks_learn.Desk). 없으면 그 화면은 상태만 보인다."""
+        """marks: [숫자 알려 주기] 화면의 일(marks_learn.Desk). 없으면 그 화면은 상태만 보인다."""
         self.db = db
         self.builder = builder
         self.generated_at = generated_at
@@ -118,7 +119,7 @@ class Site:
         """묶음마다의 모습(판·캡처·서판의 수와 상태). 다르면 그 묶음이 바뀐 것이다."""
         out = {}
         for sql in (
-                "SELECT id, closed_at FROM batches",
+                "SELECT id, closed_at, name FROM batches",
                 "SELECT batch_id, MAX(id), TOTAL(seconds), GROUP_CONCAT(status || deaths || IFNULL(master, '') || "
                 "(waystone IS NULL)) FROM runs GROUP BY batch_id",
                 "SELECT r.batch_id, COUNT(*), MAX(c.taken_at), TOTAL(c.analyzed_at IS NOT NULL), TOTAL(c.unknown)"
@@ -237,7 +238,8 @@ class Site:
             if key in seen:
                 continue
             seen.add(key)
-            out.append(dict(webdata.tablet_view(webdata._info(info), tid), batch_id=bid))
+            name = self.summaries[bid][1]["name"] if bid in self.summaries else None
+            out.append(dict(webdata.tablet_view(webdata._info(info), tid), batch_id=bid, batch_name=name))
             if len(out) >= 100:
                 break
         return out
@@ -444,11 +446,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, site.unknown(query["league"][0] if "league" in query else None))
         if path == "/api/tablets":
             return self._send(200, {"tablets": site.tablets(query.get("league", [""])[0])})
-        if path in ("/api/marks", "/api/marks/cells"):
+        if path in ("/api/marks", "/api/marks/cells", "/api/marks/work"):
             if site.marks is None:
-                return self._error(404, "이 서버에서는 글자 모양을 만들 수 없습니다.")
+                return self._error(404, "이 서버에서는 숫자를 익힐 수 없습니다.")
             if path == "/api/marks":
                 return self._send(200, site.marks.status())
+            if path == "/api/marks/work":
+                return self._send(200, self._work(site))
             cell = query.get("cell", [""])[0]
             if cell and not re.fullmatch(r"[1-9][0-9]{0,2}", cell):
                 return self._error(400, "칸 크기를 읽지 못했습니다.")
@@ -470,6 +474,21 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             return self._image(int(m.group(1)))
         return self._error(404, "없는 주소입니다.")
+
+    @staticmethod
+    def _work(site):
+        """숫자를 익힌 뒤의 계산(learnwork.Work). 끝났으면 받아 둔 시세를 다시 읽고(새 분류의 보상이 생겼을 수 있다) 묶음을 새로 만든다."""
+        work = site.marks.work
+        if work is None:
+            return {"state": "idle", "done": 0, "total": 0}
+        view = work.view()
+        if view["state"] != "running" and work.fresh:
+            work.fresh = False
+            site.builder.basis = site.marks.cached_basis()
+            site.builder._prices.clear()
+            site.builder._priced.clear()
+            site.refresh()
+        return view
 
     def _image(self, cid):
         """기록에 있는 캡처 id로만, 캡처 폴더 안의 파일만."""
@@ -531,6 +550,8 @@ class Handler(BaseHTTPRequestHandler):
         method, names = OPS[body["op"]]
         if "master" in names and "master" not in body:      # null은 '모름으로'라는 뜻이라 빠진 것과 가른다
             return self._error(400, "대가(master)가 없습니다.")
+        if "name" in names and "name" not in body:          # 같은 까닭: null은 '이름 지우기'
+            return self._error(400, "이름(name)이 없습니다.")
         args = {n: body.get(n) for n in names}
         rename = {"batch": "bid", "run": "run_id", "reward": "reward_id", "tablet": "tablet_id", "edit": "edit_id"}
         args = {rename.get(k, k): v for k, v in args.items()}
@@ -550,24 +571,24 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, result)
 
     def _marks(self, path, body):
-        """[글자 모양]: 만들기(문제가 없으면 데이터 폴더에 저장)와 지우기. 기록(DB)은 고치지 않는다(되돌리기 없음)."""
+        """[숫자 알려 주기]: 익히기(문제가 없으면 데이터 폴더에 저장)와 지우기. 기록(DB)은 고치지 않는다(되돌리기 없음)."""
         desk = self.server.site.marks
         if desk is None:
-            return self._error(404, "이 서버에서는 글자 모양을 만들 수 없습니다.")
+            return self._error(404, "이 서버에서는 숫자를 익힐 수 없습니다.")
         if not isinstance(body, dict):
             return self._error(400, "요청을 읽지 못했습니다.")
         try:
             with self.server.lock:
                 if path == "/api/marks/make":
-                    return self._send(200, desk.make(body.get("cell"), body.get("answers")))
+                    return self._send(200, desk.make(body.get("cell"), body.get("answers"), body.get("fresh")))
                 if path == "/api/marks/without":
                     return self._send(200, desk.set_without(body.get("cell"), body.get("on")))
                 done = desk.delete(body.get("cell"))
-                return self._send(200, {"deleted": done, "message": "이 PC에서 만든 글자 모양을 지웠습니다." if done
-                                        else "이 PC에서 만든 글자 모양이 없습니다."})
+                return self._send(200, {"deleted": done, "message": "이 PC에서 익힌 숫자를 지웠습니다." if done
+                                        else "이 PC에서 익힌 숫자가 없습니다."})
         except ValueError as err:
             return self._error(400, str(err))
         except (OSError, sqlite3.Error) as err:
-            self.server.log(f"[글자 모양] {path}: {err}")
-            return self._error(500, f"글자 모양을 만들지 못했습니다: {err}")
+            self.server.log(f"[숫자 알려 주기] {path}: {err}")
+            return self._error(500, f"숫자를 익히지 못했습니다: {err}")
 

@@ -1,4 +1,4 @@
-"""단축키가 눌렸을 때 하는 일: 기록 켜기·끄기, 보상 캡처, 서판·경로석 등록. 모두 가볍다. 분석과 시세는 stats 명령이 한다.
+"""단축키가 눌렸을 때 하는 일: 기록 켜기·끄기, 보상 캡처, 서판·경로석 등록. 모두 가볍다. 분석은 여기서 하지 않는다(따로 띄운 프로세스).
 
 화면 복사, 소리, 시계는 밖에서 넣어 준다(시험에서 가짜로 바꿔 끼운다).
 - 캡처 키: 가장 최근에 끝난 판이 있을 때만 화면을 한 번 복사해 이미지로 저장한다. 인식은 하지 않는다.
@@ -30,7 +30,7 @@
 """
 import contextlib
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .grid import count_occupied
 from .png import encode_png
@@ -155,7 +155,7 @@ class Actions:
     # 그 스레드에서 직접 부르지 말고 단축키 스레드로 넘겨 부르게 한다.
 
     def status(self):
-        """지금 상태. recording, batch_id, tablets(수), slots, runs(캡처가 있는 완료 판 수), in_map이 기본이고,
+        """지금 상태. recording, batch_id, batch_name(사용자가 붙인 이름 또는 None), tablets(수), slots, runs(캡처가 있는 완료 판 수), in_map이 기본이고,
         오버레이용으로 at_home(은신처인지, 모르면 None), tablet_names, recorded(기록된 판 수), last_run, skipped([(묶음 안 순번, 맵 이름이나 지역 ID)]),
         unconfirmed("저장할까요?"를 묻는 중인 캡처 id), waystone(다음 판을 기다리는 경로석의 해석 결과), keys, since(이번에 watch를 켠 시각, [끝내기] 확인용)가 있다."""
         bid = self.store.open_batch()
@@ -164,7 +164,8 @@ class Actions:
         pending = self.store.pending_waystone()
         in_run = bool(self.in_map()) and bool(runs) and runs[-1]["status"] == "active"
         import json
-        return {"recording": bid is not None, "batch_id": bid, "tablets": len(names), "slots": self.tablet_slots,
+        return {"recording": bid is not None, "batch_id": bid,
+                "batch_name": self.store.batch_name(bid) if bid else None, "tablets": len(names), "slots": self.tablet_slots,
                 # 대가: master는 지금 대가(None이면 정하지 않음), run_master는 맵 안에 있는 기록 중인 판에 적힌 대가
                 # (in_run일 때만 뜻이 있다. None이면 모름)
                 "masters": self.masters, "master": current(self.store, self.masters), "in_run": in_run,
@@ -381,6 +382,14 @@ class Actions:
         except OSError:
             return None
 
+    def _later(self, before):
+        """지금 시각. 덮어쓸 앞 캡처의 taken_at과 같은 초면(또는 시계가 뒤로 갔으면) 그보다 1초 뒤로 적는다: 분석이 다시 찍은 것을
+        taken_at으로 알아보므로(store.save_rewards) 달라야 한다."""
+        now = self.clock()
+        if not before or now > before:
+            return now
+        return (datetime.strptime(before, "%Y-%m-%d %H:%M:%S") + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+
     def capture(self, icon=False):
         """화면을 한 번 복사해 저장한다. icon: 아이콘 오른쪽 클릭으로 불렀다. ask_capture면 저장한 뒤 오버레이가 묻는다.
         같은 귀환의 앞 캡처를 덮어쓰지 않는 때가 둘 있다: 판으로 세지 않는 지역에 다녀온 뒤(다른 곳의 전리품일 수 있어 화면도
@@ -401,7 +410,7 @@ class Actions:
         seen = replace and self.store.capture_snapshot(replace[0])["captures"][0]["occupied"]    # 앞 캡처의 아이템 칸 수
         if icon and seen:
             return self._guide(f"이미 캡처했습니다. 다시 찍으려면 {self.capture_key}를 누르세요.")
-        taken_at = self.clock()
+        taken_at = self._later(replace and self.store.capture_source(replace[0])[0])
         try:
             with self.screen_guard(self.grid):      # 오버레이가 칸과 겹치면 그동안 숨긴다
                 rows, grid = self.grab(self.grid)   # 화면 복사: 이 키 입력에 한 번
@@ -441,7 +450,7 @@ class Actions:
         if note:
             self.log(f"[캡처] {note}")
         self.sound(OK if occupied else EMPTY)
-        self.on_event({"type": "captured", "id": cid, "occupied": occupied, "added": added and not replace,
+        self.on_event({"type": "captured", "id": cid, "taken_at": taken_at, "occupied": occupied, "added": added and not replace,
                        "replaced": previous is not None, "ask": ask, "key": self.capture_key, "note": note})
         self._changed()
         return OK if occupied else EMPTY
@@ -590,7 +599,10 @@ class Actions:
             except OSError as err:      # 남아도 기록에는 없다. 같은 이름으로 다시 찍으면 덮인다
                 self.log(f"[캡처] 버린 이미지를 지우지 못했습니다: {err}")
             self.log(f"[캡처] #{cid} 버렸습니다. 이 판은 아직 캡처하지 않은 것으로 돌아갑니다.")
+        back = previous and snapshot["captures"][0]
         self.sound(OFF)
+        self.on_event({"type": "discarded", "id": cid, "taken_at": back["taken_at"] if back else None,     # 되돌아온 앞 캡처의 것
+                       "occupied": back["occupied"] if back else None})
         self._changed()
         return OK
 

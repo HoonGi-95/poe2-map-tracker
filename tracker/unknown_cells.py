@@ -104,6 +104,12 @@ def recording_batches(db):
         "SELECT MAX(id) FROM batches WHERE closed_at IS NULL GROUP BY league") if bid is not None}
 
 
+def batch_names(db, batch_ids):
+    """{묶음 id(글): 사용자가 붙인 이름}. 이름이 있는 것만."""
+    return {str(bid): name for bid, name in db.execute("SELECT id, name FROM batches WHERE name IS NOT NULL ORDER BY id")
+            if bid in batch_ids}
+
+
 def run_numbers(db, batch_ids):
     """{판 id: 묶음 안의 순번(1부터)}. webdata와 같은 순서(시작 시각, id, 통계에 보이는 판만)."""
     out = {}
@@ -290,6 +296,7 @@ def build(db, league, capture_view, image_dir, memo=None, persist=False, log=Non
         "groups": out_groups,
         "locked": len(locked),
         "locked_batches": sorted({c["batch_id"] for c in locked}),
+        "batch_names": batch_names(db, {c["batch_id"] for c in cells + locked}),
         "no_image": sum(1 for g in out_groups if not g["image"]),
         "captures": {str(k): v for k, v in captures.items()},
         "settings": {"max_distance": MAX_DISTANCE},

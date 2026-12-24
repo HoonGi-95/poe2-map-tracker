@@ -642,7 +642,7 @@ class WatchStaysLight(unittest.TestCase):
     def test_hotkey_side_does_not_import_recognition(self):
         import subprocess
         code = ("import sys, tracker.__main__ as m, tracker.actions, tracker.capture, tracker.hotkeys, tracker.grid,"
-                " tracker.clipboard, tracker.gridshot;"
+                " tracker.clipboard, tracker.gridshot, tracker.overlay, tracker.capturevalue, tracker.value_view;"
                 "print(sorted(n for n in sys.modules if n.startswith('tracker')))")
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True).stdout

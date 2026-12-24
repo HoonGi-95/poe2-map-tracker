@@ -21,6 +21,7 @@ from ctypes import wintypes
 
 from . import keyspec
 from . import overlay_view as view
+from . import value_view
 from .overlay_help import draw_help
 from .overlay_master import MasterRow
 from .reminder import CaptureReminder
@@ -63,8 +64,8 @@ def monitor_of(x, y):
     return r.left, r.top, r.right - r.left, r.bottom - r.top
 
 
-# 설정 창에서 바꾸는 overlay 설정: 알림 띠, 아이콘 오른쪽 클릭 캡처, 캡처한 뒤 저장할지 묻기
-REMINDER_KEYS = ("capture_banner", "next_step", "icon_capture", "capture_confirm")
+# 설정 창에서 바꾸는 overlay 설정: 알림 띠, 아이콘 오른쪽 클릭 캡처, 캡처한 뒤 저장할지 묻기, 캡처한 판의 가치 보이기
+REMINDER_KEYS = ("capture_banner", "next_step", "icon_capture", "capture_confirm", "capture_value")
 ACTIONS = (("toggle", "기록 켜기·끄기"), ("capture", "캡처"), ("register", "서판·경로석 등록"))
 
 
@@ -260,6 +261,7 @@ class Overlay:
     banner_area() -> (게임 창의 (x, y, w, h) 또는 None, 보상을 읽을 칸의 (x, y, w, h) 또는 None): 알림 띠를 둘 자리.
     commands에 master(id)가 있으면 작은 글 줄 아래에 대가 줄을 둔다.
     commands의 yes·no는 등록 키가 묻는 것(actions._ask)의 답이다.
+    commands에 glyphs가 있으면 숫자를 익히지 않아 값을 못 낼 때 [숫자 알려 주기]를 둔다.
     save(changes): 이 PC의 설정에 저장. change_key(action, spec): 키를 바꿈.
     trial_register(spec, done): 지금 등록할 수 있는지 알아보고 done(bool)을 메인 스레드에서 부른다. 우리 키를 해제한
     뒤에(단축키 스레드에서 suspend 다음 차례로) 시험해야 우리 키를 '다른 프로그램의 키'로 잘못 보지 않는다.
@@ -287,6 +289,10 @@ class Overlay:
         self.popup_model = None
         self.capture_question = None    # 답을 기다리는 "저장할까요?"(다른 옆 창이 덮어도 그 창이 닫히면 다시 보인다)
         self.master_question = None     # "대가를 골라 주세요"(위와 같다. 고르거나 맵에 들어가면 닫힌다)
+        self.value = self.value_key = None  # 방금 캡처한 판의 가치(value_view)와 그 캡처 (id, taken_at). 맵에 들어가면 지운다
+        self.value_event = None         # 그 captured 이벤트
+        self.value_told = False         # 옆 창으로 이미 알렸는지
+        self.value_model = None         # 다른 옆 창이 닫힌 뒤에 보일 값
         self.update_offer = None        # 새 버전이 있을 때만(set_update). 은신처에서만 보인다
         self.update_offered = False
         self.update_failed = None       # 맵 안에서 온 업데이트 실패. 은신처로 돌아오면 한 번 띄운다
@@ -368,7 +374,7 @@ class Overlay:
         위젯은 한 번만 만들고 필요 없을 때는 숨긴다(_show). 무엇이 보일지는 _refresh_panel이 정한다."""
         p = self.panel = tk.Frame(self.body, bg=C["panel"], padx=self._px(12), pady=self._px(9))
         width = self._px(PANEL_WIDTH)
-        self.warn_font = tkfont.Font(root=self.root, font=FONT)     # 경고를 한 줄로 자르는 데 폭을 잰다
+        self.warn_font = tkfont.Font(root=self.root, font=FONT)     # 경고와 묶음 이름을 한 줄로 자르는 데 폭을 잰다
         p.columnconfigure(0, minsize=width)
         width = self.width = width - 6      # 글의 폭: 라벨 안쪽 여백만큼 좁혀, 긴 글이 창을 넓히지 않게
         gap = (0, self._px(6))
@@ -416,6 +422,8 @@ class Overlay:
         self.now_title.pack(fill="x")
         self.now_note = label(self.now_body, FONT, "note", wraplength=width - self._px(24))
         self.now_note.pack(fill="x")
+        self.now_small = label(self.now_body, SMALL, "text2", wraplength=width - self._px(24))
+        self.learn_btn = _button(self.now_body, value_view.LEARN[0], lambda: self._do(value_view.LEARN[1]))
 
         # 화면 위 안내가 떠 있는 동안만: 안내는 클릭이 지나가 단추를 둘 수 없다
         self.guide_btn = link(p, view.GUIDE_OFF, self.stop_guide)
@@ -558,6 +566,8 @@ class Overlay:
     def set_reminders(self, changes):
         """설정 창에서 바꾼 REMINDER_KEYS를 바로 쓴다."""
         self.s.update(changes)
+        if not self.s.get("capture_value", True):
+            self._forget_value()
         self._refresh_panel()
         self._place()
         self._apply_visibility()
@@ -663,6 +673,8 @@ class Overlay:
 
     def set_status(self, status):
         self.status = status
+        if status["in_map"]:
+            self._forget_value()
         if self.capture_question is not None and status.get("unconfirmed") != self.capture_question.payload:
             self._close_capture_question()      # 답이 없는 채로 다음 판이 시작됨, 기록 끝, 캡처 키로 다시 찍음
         if self.master_question is not None and (status.get("master") is not None or not status["recording"]
@@ -729,11 +741,22 @@ class Overlay:
         elif kind == "captured":
             self.reminder.captured(ev)
             self.capture_question = view.capture_popup(ev) if ev["ask"] else None
+            self._forget_value()
+            if ev.get("valuing"):       # 값은 따로 도는 프로세스가 곧 알려 준다(set_value)
+                self._expect_value(ev)
             if self.capture_question:
+                if self.value:
+                    self.capture_question = value_view.fill(self.capture_question, self.value, ev["occupied"])
                 self.show_popup(self.capture_question)
+            elif self.value:
+                self.show_popup(value_view.saved_popup(self.value, ev, self._popup_seconds()))
             elif not ev["occupied"] or ev.get("note"):
                 lines = [None if ev["occupied"] else view.EMPTY_CAPTURE, ev.get("note")]
                 self.show_popup(view.message_popup("\n".join(filter(None, lines)), self._popup_seconds(), "warn"))
+        elif kind == "discarded":       # 앞 캡처로 되돌아갔으면 그 값을 다시 알아본다(펼친 창에만)
+            self._forget_value()
+            if ev.get("valuing"):
+                self._expect_value(ev, told=True)
         elif kind == "fail":
             self.reminder.click_done()
             self.show_popup(view.message_popup(ev["text"], self._popup_seconds(), "crit"))
@@ -750,6 +773,46 @@ class Overlay:
             self._app_update_event(ev)
         elif kind == "menu":
             self._show_aside(view.menu_popup(ev, self._popup_seconds()))
+
+    # ---- 캡처한 판의 가치(__main__의 capturevalue.Valuer가 알려 준다)
+
+    def _expect_value(self, ev, told=False):
+        self.value_key, self.value_event = (ev["id"], ev["taken_at"]), ev
+        self.value, self.value_told = value_view.PENDING, told
+
+    def _forget_value(self):
+        self.value = self.value_key = self.value_event = self.value_model = None
+        if self.popup_model is not None and self.popup_model.kind == "saved":
+            self.hide_popup()
+
+    def set_value(self, key, value):
+        """key: 그 값을 알아본 캡처 (id, taken_at). 그 사이 버렸거나 다시 찍었거나 맵에 들어갔으면 버린다."""
+        if key != self.value_key:
+            return
+        if value["state"] == "gone":
+            self._forget_value()
+        else:
+            self.value = value
+            self._tell_value(value, value["state"] not in value_view.WAITING)
+        self._refresh_panel()
+        self._place()
+
+    def _tell_value(self, value, final):
+        """옆 창에 값을 넣는다. 묻는 중이면 그 창에, 이미 [저장]을 눌렀으면 짧게 따로. 떠 있는 다른 창은 덮지 않는다."""
+        ev, old = self.value_event, self.capture_question
+        if old is not None:
+            model = value_view.fill(view.capture_popup(ev), value, ev["occupied"])
+            if (model.head, model.lines) != (old.head, old.lines):
+                self.capture_question = model
+                if self.popup_model is old:
+                    self.show_popup(model)
+        elif not self.value_told:
+            model = value_view.saved_popup(value, ev, self._popup_seconds())
+            if self.popup_model is not None and self.popup_model.kind == "saved" or final and self.popup_model is None:
+                self.show_popup(model)
+            elif final:
+                self.value_model = model
+        self.value_told = self.value_told or final
 
     def set_update(self, offer):
         """새 버전(selfupdate.Updater.offer): 은신처에서 옆 창으로 한 번 알리고, 펼친 창에 단추를 둔다."""
@@ -802,7 +865,7 @@ class Overlay:
         self._refresh_keys()
 
     def _refresh_status(self, s, keys, failures):
-        box = view.now_box(s, self.reminder_runs, self.reminder.empty)
+        box = value_view.box(view.now_box(s, self.reminder_runs, self.reminder.empty), s, self.value)
         urgent = box is not None and box[0] == view.NOW
         fill, ring, mark = view.icon(s, urgent, bool(failures))
         self.reminder.paint(fill, ring)
@@ -810,7 +873,7 @@ class Overlay:
         text, color = view.head(s)
         self.title.configure(text=text)
         self.dot.itemconfigure(self.dot_mark, fill=color)
-        sub = view.sub_line(s)
+        sub = view.sub_line(s, lambda text: self.warn_font.measure(text) <= self.width)
         self.sub.configure(text=sub)
         _show(self.sub, sub)
         if self.master_row is not None:
@@ -820,10 +883,14 @@ class Overlay:
         if box:
             bg, edge = view.BOX[box[0]]
             self.now.configure(bg=edge)
-            for w in (self.now_body, self.now_title, self.now_note):
+            for w in (self.now_body, self.now_title, self.now_note, self.now_small):
                 w.configure(bg=bg)
             self.now_title.configure(text=box[1])
             self.now_note.configure(text=box[2])
+            self.now_small.configure(text=box[3])
+            for w, on, how in ((self.now_small, box[3], {"fill": "x"}),
+                               (self.learn_btn, box[4] and "glyphs" in self.commands, {"anchor": "w", "pady": (self._px(4), 0)})):
+                w.pack(**how) if on else w.pack_forget()
         _show(self.guide_btn, self.s.get("next_step", True) and not self.reminder.due and view.at_home(s)
               and view.next_step(s, self.reminder_runs))
         on = s["recording"]
@@ -897,9 +964,14 @@ class Overlay:
     def _draw_popup(self, model):
         tk.Label(self.popup_body, text=model.title, font=BOLD, fg=C[model.tone], bg=C["panel"], anchor="w",
                  justify="left", wraplength=320).pack(fill="x")
+        if model.head:
+            tk.Label(self.popup_body, text=model.head, font=BOX_TITLE, fg=C["text"], bg=C["panel"], anchor="w",
+                     justify="left", wraplength=320).pack(fill="x", pady=(2, 2))
         for line in model.lines:
             tk.Label(self.popup_body, text=line, font=FONT, fg=C["text"], bg=C["panel"], anchor="w",
                      justify="left", wraplength=320).pack(fill="x")
+        for text, action in model.extra if "glyphs" in self.commands else ():
+            _button(self.popup_body, text, lambda a=action: self._do(a), tone="gold2").pack(anchor="w", pady=(6, 0))
         if model.buttons:
             row = tk.Frame(self.popup_body, bg=C["panel"])
             row.pack(fill="x", pady=(6, 0))
@@ -918,6 +990,10 @@ class Overlay:
             self.show_popup(waiting)        # 덮었던 다른 옆 창이 닫힘
             return
         self.popup_model = None
+        if self.value_model is not None:
+            model, self.value_model = self.value_model, None
+            self.show_popup(model)
+            return
         self._apply_visibility()
 
     def capture_settled(self):

@@ -4,6 +4,7 @@
 
 규칙(주 세션이 정한 기본값, decisions.md 2026-12-10 "통계 화면에서 고치기"):
 - 진행 중인(열린) 묶음과 그 판은 고치지 않는다. watch가 같은 DB에 쓰고 있을 수 있어서다. 기록을 끈(Ctrl+F3) 뒤 고친다.
+  묶음 이름만 예외다(batch_name): watch는 이름 칸을 쓰지 않으므로 겹치지 않는다.
 - 편집 하나는 트랜잭션 하나다(짧게). DB는 busy timeout(store.Store의 10초)으로 watch와 함께 쓴다.
 - 모든 편집은 edits 표에 남긴다(언제, 무엇을, 전·후 값). 되돌리기(undo)는 그 기록으로 한다.
 - 지우기는 행을 trash 표로 옮긴다(원래 행 전체를 JSON으로). 되돌리면 같은 id로 돌려놓는다. 그래서 통계를 읽는 다른 곳
@@ -21,6 +22,7 @@
 """
 import json
 import re
+import unicodedata
 from datetime import datetime, timedelta
 
 from .runs import ACTIVE, COMPLETED
@@ -32,6 +34,8 @@ TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2})?$")
 MAX_SECONDS = 24 * 3600
 MAX_COUNT = 100000
 MAX_TEXT = 4000
+MAX_NAME = 40       # 묶음 이름의 글자 수
+BLANKS = frozenset("\u115f\u1160\u3164\uffa0\u2800")     # 글자로 치지만 빈칸으로 보이는 것(한글 채움 문자, 빈 점자)
 # 편집 기록의 글(edits.summary)에 적힌 판 번호(DB). 보일 때 화면에서 쓰는 말로 바꾼다(Editor.readable)
 RUN_IN_SUMMARY = re.compile(r"^판 (\d+)(?:\((.*)\)(?=을 묶음 | 맵 안 시간 | 대가 )|(?=의 |에 ))")
 MAX_BULK = 2000     # 모름 칸 몰아 정리(rewards.*) 한 번에 고치는 줄 수. 요청 본문(64KB) 안에 들어가는 만큼
@@ -62,6 +66,30 @@ def parse_int(value, what, low, high):
     if isinstance(value, bool) or not low <= n <= high:
         raise EditError(f"{what}은(는) {low}부터 {high}까지입니다.")
     return n
+
+
+def parse_name(value):
+    """묶음 이름: 앞뒤 공백을 뗀 글. 비어 있으면 None(이름 없음). 줄바꿈이나 보이지 않는 글자(제어, 서식)가
+    있거나, 보이는 글자가 하나도 없거나, 길면 EditError. 서식 글자(Cf)는 모두 거절하므로 U+200D로 이은 이모지(가족 등)도 넣을 수
+    없다. 보통 이모지와 변형 선택자(U+FE0F)는 된다."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise EditError("묶음 이름은 글자로 넣으세요.")
+    name = value.strip()
+    kinds = [unicodedata.category(c) for c in name]
+    if any(k in ("Cc", "Cf", "Cs", "Zl", "Zp") for k in kinds):
+        raise EditError("묶음 이름에 줄바꿈이나 보이지 않는 글자가 들어 있습니다. 여러 그림을 이어 만든 이모지도 넣을 수 없습니다.")
+    if name and all(k[0] in "MZ" or c in BLANKS for c, k in zip(name, kinds)):
+        raise EditError("묶음 이름에 보이는 글자가 없습니다. 이름을 지우려면 칸을 비우세요.")
+    if len(name) > MAX_NAME:
+        raise EditError(f"묶음 이름은 {MAX_NAME}자까지입니다(지금 {len(name)}자).")
+    return name or None
+
+
+def named(b):
+    """편집 기록과 알림에 적을 묶음: 묶음 3 또는 묶음 3('이름')."""
+    return f"묶음 {b['id']}" + (f"('{b['name']}')" if b["name"] else "")
 
 
 def parse_id(value, what):
@@ -233,6 +261,36 @@ class Editor:
             return {"edit": eid, "message": f"묶음 {bid}을(를) 추가했습니다.", "batches": [bid], "batch": bid}
         return self._do(go)
 
+    def batch_name(self, bid, name):
+        """묶음 이름을 붙이거나 바꾸거나(None이나 빈 글이면) 지운다. 같은 이름이 여럿이어도 된다. 기록 중인 묶음도 된다.
+        source는 바꾸지 않는다('수정됨'은 수치에 드는 것을 고쳤을 때만)."""
+        b = self._batch(bid)
+        name = parse_name(name)
+        if b["name"] == name:
+            raise EditError("바뀐 것이 없습니다.")
+        quoted = lambda n: f"'{n}'" if n else "없음"
+
+        def go():
+            self.db.execute("UPDATE batches SET name=? WHERE id=?", (name, b["id"]))
+            eid = self._log("batch.name", b["league"], f"batch:{b['id']}",
+                            f"묶음 {b['id']} 이름 {quoted(b['name'])} → {quoted(name)}",
+                            before={"name": b["name"]}, after={"name": name})
+            return {"edit": eid, "batches": [b["id"]],
+                    "message": f"묶음 {b['id']}의 이름을 바꿨습니다: {name}" if name else f"묶음 {b['id']}의 이름을 지웠습니다."}
+        return self._do(go)
+
+    def _undo_batch_name(self, bid, before, after, mark):
+        b = self._row("batches", bid)
+        if b is None:
+            raise EditError("고친 대상이 지금은 없습니다(그 뒤에 지웠을 수 있습니다).")
+        if b["name"] != after["name"]:
+            raise EditError("그 뒤에 다시 고친 값이 있습니다. 나중 편집부터 되돌리세요.")
+
+        def go():
+            self.db.execute("UPDATE batches SET name=? WHERE id=?", (before["name"], bid))
+            return mark([bid])
+        return self._do(go)
+
     def batch_delete(self, bid):
         b = self._closed_batch(bid)
 
@@ -243,13 +301,13 @@ class Editor:
             rewards = [w for c in caps for w in self._rows("rewards", "capture_id=?", (c["id"],))]
             tablets = self._rows("tablets", "batch_id=?", (b["id"],))
             eid = self._log("batch.delete", b["league"], f"batch:{b['id']}",
-                            f"묶음 {b['id']} 삭제(판 {len(runs)}개, 서판 {len(tablets)}장)", before={"id": b["id"]})
+                            f"{named(b)} 삭제(판 {len(runs)}개, 서판 {len(tablets)}장)", before={"id": b["id"]})
             self._trash(eid, "rewards", rewards, _reward_ident)
             self._trash(eid, "captures", caps)
             self._trash(eid, "runs", runs, _run_ident)
             self._trash(eid, "tablets", tablets)
             self._trash(eid, "batches", [b])
-            return {"edit": eid, "message": f"묶음 {b['id']}을(를) 지웠습니다. [되돌리기]로 돌려놓을 수 있습니다.",
+            return {"edit": eid, "message": f"{named(b)}을(를) 지웠습니다. [되돌리기]로 돌려놓을 수 있습니다.",
                     "batches": [b["id"]]}
         return self._do(go)
 
@@ -688,6 +746,8 @@ class Editor:
         if op == "batch.phase":
             # 2026-12-23에 뺀 단계(초반·후반)를 고친 옛 기록. 이제 읽지도 쓰지도 않는 칸이라 건드리지 않고 알리기만 한다
             raise EditError("묶음의 단계(초반·후반)는 이제 쓰지 않아 되돌리지 않습니다. 통계에는 영향이 없습니다.")
+        if op == "batch.name":
+            return self._undo_batch_name(int(tid), before, after, mark)
         if op == "runs.master":
             return self._undo_runs_master(int(tid), before, after, mark)
         table = {"run": "runs", "reward": "rewards"}[kind]

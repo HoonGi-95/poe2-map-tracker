@@ -99,7 +99,8 @@ const editing = {
 };
 const sandbox = { console, setTimeout, clearTimeout, setInterval: () => 0, addEventListener: () => {}, document, location: { hash: "#/batch/5" } };
 sandbox.window = sandbox;
-sandbox.TrackerAPI = { editing };
+const batchLabel = (id, name) => (name ? `${name} · 묶음 ${id}` : `묶음 ${id}`);       // api.js와 같게
+sandbox.TrackerAPI = { editing, batchLabel };
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(process.argv[2], "edit.js"), "utf8"), sandbox);
 const TE = sandbox.TrackerEdit;
@@ -127,9 +128,10 @@ const openB = Object.assign({}, closed, { id: 6, status: "open", closed_at: null
   const out = {};
 
   // 편집 서버가 아니면 칸을 더하지 않는다
-  sandbox.TrackerAPI = { editing: null };
+  sandbox.TrackerAPI = { editing: null, batchLabel };
+  out.noName = TE.nameButton(closed, ctx);
   out.noEditing = TE.rowAction("batches", { league: "Standard" }, ctx);
-  sandbox.TrackerAPI = { editing };
+  sandbox.TrackerAPI = { editing, batchLabel };
 
   // 묶음 목록
   const rowB = TE.rowAction("batches", { league: "Standard" }, ctx);
@@ -228,6 +230,32 @@ const openB = Object.assign({}, closed, { id: 6, status: "open", closed_at: null
   okOf(top()).click();
   await tick(); await tick();
   out.detailDeleted = { calls: calls.slice(), hash: sandbox.location.hash };
+
+  // [이름 바꾸기]: 기록 중인 묶음에도 있다. Esc는 취소, 그대로 Enter면 요청 없이 닫고, 바꾸고 Enter면 저장, 비우면 지운다
+  calls.length = 0;
+  const named = Object.assign({}, openB, { name: "가짜 이름" });
+  const nb = TE.nameButton(named, ctx);
+  document.body.append(nb);
+  const open = () => { nb.click(); return top().querySelector("input"); };
+  const enter = async () => { top().querySelector("form").dispatch("submit"); await tick(); await tick(); };
+  const field = open();
+  out.rename = { button: nb.textContent, title: titleOf(top()), value: field.value, max: field.getAttribute("maxlength"), focus: document.activeElement === field };
+  field.value = "안 저장함";
+  top().dispatch("cancel");
+  await tick();
+  open();
+  await enter();
+  out.rename.quiet = { calls: calls.length, dialogs: dialogs().length };
+  open().value = "새 이름";
+  await enter();
+  open().value = "";
+  await enter();
+  out.rename.calls = calls.slice();
+  const row = TE.rowAction("batches", { league: "Standard" }, ctx)(Object.assign({}, closed, { name: "가짜 이름" }));
+  document.body.append(row);
+  row.click();
+  out.rename.del = titleOf(top());
+  cancelOf(top()).click();
 
   console.log(JSON.stringify(out));
 })().catch((e) => { console.error(e && e.stack || e); process.exit(1); });

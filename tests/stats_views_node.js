@@ -150,6 +150,87 @@ async function staticRun(out) {
   out.loaded = win.loaded;
 }
 
+// 숫자를 익히지 않아 미룬 캡처가 있으면 요약의 맨 위에 큰 안내가 다른 수치보다 먼저. 묶음이 없어도. 기록에는 없다
+async function learnRun(out) {
+  const site = readSite(), cur = site.data.leagues.current, base = site.data.batches[cur];
+  out.learn = {};
+  const named = base.batches.map((b) => Object.assign({}, b, { name: `지어낸 이름 ${b.id}` }));      // 묶음 이름과 안내가 함께 있는 화면
+  for (const [name, marks, batches] of [["waiting", { missing: [53], waiting: 7 }, named], ["empty", { missing: [53], waiting: 7 }, []],
+    ["nothing", { missing: [53], waiting: 0 }, base.batches], ["made", { missing: [], waiting: 0 }, base.batches],
+    ["more", { missing: [], waiting: 0, more: { cell: 53, digits: ["8", "9"] } }, named]]) {
+    const fetch = async (url) => {
+      const p = new URL(url).pathname;
+      const body = p === "/api/leagues" ? Object.assign({}, site.data.leagues, { marks }) : p === "/api/batches" ? Object.assign({}, base, { batches })
+        : p === "/api/options" ? site.options.leagues[cur] : /^\/api\/batches\//.test(p) ? Object.assign({}, site.batches[BID].batch, { runs: [] }) : null;
+      return { ok: !!body, status: body ? 200 : 404, json: async () => JSON.parse(JSON.stringify(body || { error: "없음" })) };
+    };
+    const win = boot(WEB, FILES, { token: "t0k", fetch, origin: "http://127.0.0.1:9/", hash: "#/" });
+    await settle();
+    const main = one(win, "#main"), card = one(win, ".learn-card");
+    const got = { card: text(card), place: main.children.indexOf(card), href: card && card.querySelector("a").getAttribute("href"),
+      best: text(one(win, ".card.is-best")), note: !one(win, "#marks-note").hidden };
+    await go(win, "#/todo");
+    out.learn[name] = Object.assign(got, { todoCard: !!one(win, ".learn-card"), todoNote: !one(win, "#marks-note").hidden });
+  }
+}
+
+// [숫자 알려 주기]를 처음부터 끝까지. 서버의 답은 지어낸 것이다. 칸의 글자마다 모양 번호는 그 숫자다
+async function teachRun(out) {
+  const site = readSite(), t = out.teach = {};
+  const texts = ["1", "1023", "4567", "89", "12", "4"];
+  const cells = texts.map((s, i) => ({ capture_id: 1, row: 0, col: i, shapes: [...s].map(Number), box: [3, 4, 20, 15] }));
+  const status = { setting_cell: 53, missing: [53], waiting: 7, without: [], pending: 0, more: null,
+    cells: [{ cell: 53, captures: 7, waiting: 7, source: null, made_at: null, setting: true, without: false }] };
+  const start = async (make, work) => {
+    const posts = [];
+    const fetch = async (url, init) => {
+      const p = new URL(url).pathname;
+      let body = p === "/api/leagues" ? Object.assign({}, site.data.leagues, { marks: status }) : p === "/api/marks" ? status
+        : p === "/api/marks/cells" ? { cell: 53, scanned: 1, unreadable: 0, cells, answers: [], learned: [], source: null, waiting: 7,
+          captures: { 1: { image_url: "/x.png", width: 400, height: 200, grid: { x: 0, y: 0, pitch: 53, cols: 6, rows: 1 } } } }
+          : p === "/api/marks/work" ? work : p === "/api/batches" ? site.data.batches[site.data.leagues.current] : {};
+      if (p === "/api/marks/make") { posts.push(JSON.parse(init.body)); body = make(posts.length); }
+      return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) };
+    };
+    const win = boot(WEB, FILES, { token: "t0k", fetch, origin: "http://127.0.0.1:9/", hash: "#/glyphs" });
+    await settle();
+    return { win, posts, stage: () => text(one(win, ".teach")), press: (label) => press(button(one(win, ".teach"), label)) };
+  };
+  const shown = (win) => texts[Math.round(-parseFloat(one(win, ".teach .glyph-crop img").style.props.left) / 6 / 53)];
+  const type = async (s, value) => { one(s.win, "#teach-input").value = value; await s.press("다음 (Enter)"); };
+  const saved = { ok: true, saved: true, cell: 53, doubts: [], dropped: [], unusable: [], careful: true, missing: ["8", "9"], samples: {}, glyphs: { 1: ["#"] },
+    answered: { same: 3, unknown: 0, wrong: 0, cells: [] }, others: { cells: [], read: 0, unknown: 0 } };
+  const s = await start((n) => (n === 1 ? Object.assign({}, saved, { ok: false, saved: false, doubts: [{ capture_id: 1, row: 0, col: 2, answer: "4567", read: "4587" }] }) : saved),
+    { state: "done", captures: 7, again: 0 });
+  t.intro = s.stage();
+  t.frame = !!one(s.win, ".teach .teach-frame");
+  t.details = text(one(s.win, ".teach-more"));
+  await s.press("시작하기");
+  t.ask = s.stage();
+  t.firstAsked = shown(s.win);
+  await type(s, "IV");
+  t.badInput = text(one(s.win, ".teach-hint"));
+  await type(s, "1023");
+  t.second = s.stage();
+  t.known = all(s.win, ".teach-digits .is-known").map(text);
+  await s.press("이전 칸");
+  t.back = one(s.win, "#teach-input").value;
+  t.asked = 0;
+  for (; one(s.win, "#teach-input") && !s.posts.length && t.asked < 9; t.asked += 1) await type(s, shown(s.win));
+  t.doubt = s.stage();
+  t.buttons = one(s.win, ".teach-form").querySelectorAll("button").map(text).slice(0, 2);
+  await s.press("4567이 맞아요");
+  t.done = s.stage();
+  t.see = [one(s.win, ".teach a.btn-primary").getAttribute("href"), !one(s.win, ".teach a.btn-primary").hidden];
+  t.posts = s.posts;
+  const m = await start(() => saved, { state: "map", captures: 0 });
+  await m.press("시작하기");
+  await type(m, "1023");
+  await m.press("여기까지만 하고 계산하기");
+  t.early = m.posts[0].answers;
+  t.inMap = m.stage();
+}
+
 // 최고·최저와 평균: 묶음 목록만 바꿔 가며 요약과 기록을 본다. rates: [묶음 번호, 시간당 div(null이면 판 없음), 기록 중]
 async function rankRun(out) {
   const site = readSite(), cur = site.data.leagues.current, base = site.data.batches[cur];
@@ -176,6 +257,53 @@ async function rankRun(out) {
     got.cards = all(win, ".bcard").map(text);
     out.ranks[name] = got;
   }
+}
+
+// 묶음 이름: 이름을 붙인 묶음이 보이는 곳마다. 이름은 글자로만 들어가야 한다(꺾쇠를 넣어 본다)
+async function nameRun(out) {
+  const site = readSite(), cur = site.data.leagues.current;
+  const NAME = "<img src=x> 이름", posts = [];
+  const give = (b) => (b.id === BID ? Object.assign(b, { name: NAME }) : b);
+  const fetch = async (url, init) => {
+    const u = new URL(url);
+    if (init && init.method === "POST") posts.push(JSON.parse(init.body));
+    let body = null, m;
+    if (u.pathname === "/api/leagues") body = site.data.leagues;
+    else if (u.pathname === "/api/batches") body = site.data.batches[cur];
+    else if (u.pathname === "/api/edit") body = { edit: 8, message: "했습니다.", batches: [] };
+    else if (u.pathname === "/api/options") body = Object.assign({ settings: site.options.settings }, site.options.leagues[cur]);
+    else if (u.pathname === "/api/unknown") {
+      body = { league: cur, cells: 1, no_image: 0, locked: 2, locked_batches: [OPEN_BID, BID], batch_names: { [BID]: NAME }, captures: {},
+        groups: [{ key: "c1", kind: "count", name: "가짜 아이템", batches: 1, cells: [{ id: 11, capture_id: 1, run_id: 1, batch_id: BID, run: 2, row: 0, col: 0, count: null, guess: null, distance: 0 }] }] };
+    } else if ((m = u.pathname.match(/^\/api\/batches\/(\d+)$/))) body = site.batches[m[1]].batch;
+    else if ((m = u.pathname.match(/^\/api\/runs\/(\d+)$/))) body = Object.assign({ rewards: [] }, site.batches[site.data.run_batch[m[1]]].runs[m[1]]);
+    body = body && JSON.parse(JSON.stringify(body));
+    if (body && Array.isArray(body.batches)) body.batches.forEach((b) => (b && typeof b === "object" ? give(b) : b));
+    if (body && body.batch) give(body.batch);
+    if (body && body.combos) body.combos.forEach((c) => { c.batch_names = c.batch_ids.map((id) => (id === BID ? NAME : null)); });
+    return { ok: !!body, status: body ? 200 : 404, json: async () => body || { error: "없음" } };
+  };
+  const win = boot(WEB, FILES, { token: "t0k", fetch, origin: "http://127.0.0.1:9/", hash: "#/", title: "통계" });
+  await settle();
+  const col = one(win, `.flow-col[data-batch="${BID}"]`);
+  const got = { bar: [text(col.querySelector(".flow-name")), col.getAttribute("aria-label")], home: text(one(win, "#main")) };
+  await go(win, `#/batch/${BID}`);
+  Object.assign(got, { h2: text(one(win, "#main h2")), title: win.document.title, small: text(one(win, "#main h2 .bnum")),
+    card: text(one(win, `.bcard[data-batch="${BID}"] .bcard-name b`)), other: text(one(win, `.bcard[data-batch="1"] .bcard-name b`)) });
+  const search = one(win, "#batch-search");
+  search.value = "SRC=X> 이";
+  search.dispatchEvent(new win.Event("input"));
+  await tick(150);
+  got.search = all(win, ".bcard").map((c) => Number(c.dataset.batch));
+  got.rename = !!button(one(win, ".rec-head"), "이름 바꾸기");
+  await go(win, `#/batch/${OPEN_BID}`);
+  got.renameOpen = !!button(one(win, ".rec-head"), "이름 바꾸기");
+  await go(win, "#/options");
+  got.combos = all(win, '[data-table="combos"] tbody span').map((s) => s.getAttribute("title")).filter(Boolean).join(" / ");
+  await go(win, "#/unknown");
+  got.unknown = text(one(win, "#main"));
+  got.imgs = all(win, "img").filter((i) => i.getAttribute("src") === "x").length;
+  out.names = got;
 }
 
 async function httpRun(out) {
@@ -291,6 +419,9 @@ async function httpRun(out) {
   await staticRun(out);
   await httpRun(out);
   await rankRun(out);
+  await nameRun(out);
+  await learnRun(out);
+  await teachRun(out);
   console.log(JSON.stringify(out));
   process.exit(0);
 })().catch((err) => { console.error(err && err.stack || err); process.exit(1); });

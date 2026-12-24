@@ -51,6 +51,7 @@
     "next_step": true,
     "icon_capture": true,
     "capture_confirm": true,
+    "capture_value": true,
     "empty_capture_seconds": 20,
     "x": null,
     "y": null

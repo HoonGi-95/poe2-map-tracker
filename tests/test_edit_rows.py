@@ -78,6 +78,17 @@ class EditRowsTest(unittest.TestCase):
         self.assertIn("되돌리기", o["toast"])
         self.assertEqual(o["undone"], {"last": {"op": "undo", "id": 41}, "reloads": 2})
 
+    def test_rename(self):
+        o = self.out
+        self.assertIsNone(o["noName"])
+        r = o["rename"]
+        self.assertEqual((r["button"], r["title"], r["value"], r["max"], r["focus"]),
+                         ("이름 바꾸기", "묶음 6 이름 바꾸기", "가짜 이름", "40", True))
+        self.assertEqual(r["quiet"], {"calls": 0, "dialogs": 0})
+        self.assertEqual(r["calls"], [{"op": "batch.name", "args": {"batch": 6, "name": "새 이름"}},
+                                      {"op": "batch.name", "args": {"batch": 6, "name": ""}}])
+        self.assertEqual(r["del"], "가짜 이름 · 묶음 5 삭제 (1/2)")
+
     def test_detail_batch_delete_has_same_two_steps(self):
         o = self.out
         self.assertEqual(o["detail1"]["title"], "묶음 5 삭제 (1/2)")

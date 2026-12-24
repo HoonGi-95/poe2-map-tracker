@@ -36,6 +36,8 @@
   const api = () => window.TrackerAPI.editing;
   const h = (...a) => ctx.h(...a);
 
+  const label = (b) => window.TrackerAPI.batchLabel(b.id, b.name);
+
   // ---- 대화 상자(브라우저의 confirm 대신 화면 안의 <dialog>)
 
   // fields: [{name, label, value, type, hint, options:[[값, 글]], rows}]. submit(values) -> Promise(결과). 결과를 돌려주면 닫는다.
@@ -65,6 +67,7 @@
         if (f.value !== undefined && f.value !== null) input.value = String(f.value);
         if (f.placeholder) input.placeholder = f.placeholder;
         if (f.min !== undefined) input.min = String(f.min);
+        if (f.max) input.setAttribute("maxlength", String(f.max));
       }
       inputs[f.name] = input;
       body.push(h("div", { class: "field" }, h("label", { for: id, text: f.label }), input,
@@ -152,7 +155,7 @@
   // 1/2: 무엇이 지워지는지(판 수, 맵 시간, 가치, 서판)를 보이고 [다음]. 초점은 [취소]라 Enter만으로는 넘어가지 않는다.
   // 2/2: 묶음 번호를 직접 넣어야 [지우기]가 켜진다. Enter 연타나 같은 자리 두 번 누르기로는 지나가지 않는다.
   async function deleteBatch(b, total, goto) {
-    const next = await dialog(`묶음 ${b.id} 삭제 (1/2)`, {
+    const next = await dialog(`${label(b)} 삭제 (1/2)`, {
       text: `이 묶음과 그 판, 캡처 기록, 보상, 서판을 통계에서 지웁니다. 캡처 이미지 파일은 지우지 않습니다. ${UNDO_WHERE}`,
       extra: () => batchFacts(b, total),
       ok: "다음", danger: true,
@@ -160,7 +163,7 @@
     });
     if (!next) return null;
     const want = String(b.id);
-    return dialog(`묶음 ${b.id} 삭제 (2/2)`, {
+    return dialog(`${label(b)} 삭제 (2/2)`, {
       text: `정말 지우려면 묶음 번호 ${want}을(를) 넣으세요. ${UNDO_WHERE}`,
       fields: [{ name: "confirm", label: "묶음 번호" }],
       ok: "지우기", danger: true,
@@ -328,7 +331,7 @@
     const attach = button("서판 붙이기", () => attachTablet(res));
     const del = button("묶음 삭제", () => deleteBatch(b, res.runs.length, ctx.recordsHref(res.league)), "btn-danger");
     const tablets = b.tablet_list.length ? h("ul", { class: "edit-list" }, b.tablet_list.map((t) => h("li", null,
-      h("span", { text: t.name }), t.id ? button("떼기", () => confirmDelete("서판 떼기", `묶음 ${b.id}에서 '${t.name}'을(를) 뗍니다.`,
+      h("span", { text: t.name }), t.id ? button("떼기", () => confirmDelete("서판 떼기", `${label(b)}에서 '${t.name}'을(를) 뗍니다.`,
         () => call("tablet.detach", { tablet: t.id }))) : null))) : null;
     // 이 묶음의 판 모두의 대가를 한 번에(판마다는 고른 판의 [캡처 화면과 고치기]에서). 판마다 고른 것을 덮으므로 창에서 고르게 한다
     const masters = button("모든 판의 대가", () => dialog("이 묶음의 모든 판의 대가 바꾸기", {
@@ -341,6 +344,17 @@
     slot.append(bar(addRun, attach, masters, del, tablets ? h("span", { class: "edit-sub" }, h("span", { class: "muted small", text: "붙은 서판:" }), tablets) : null));
   }
 
+  // 묶음 이름: 제목 옆의 [이름 바꾸기]. 이름은 기록하는 쪽(watch)이 쓰지 않는 칸이라 기록 중인 묶음에도 붙일 수 있다
+  const NAME_MAX = 40;
+  function renameBatch(b) {
+    const old = b.name || "";
+    return dialog(`묶음 ${b.id} 이름 바꾸기`, {
+      ok: "저장",
+      fields: [{ name: "name", label: "이름", value: old, max: NAME_MAX, hint: `${NAME_MAX}자까지. 비우면 이름을 지우고 번호로만 보입니다.` }],
+      submit: (v) => (v.name.trim() === old ? Promise.resolve(null) : call("batch.name", { batch: b.id, name: v.name })),
+    });
+  }
+
   async function attachTablet(res) {
     const b = res.batch;
     let known = [];
@@ -349,8 +363,8 @@
     } catch (err) {
       known = [];
     }
-    const options = [["", "(아래에 원문 붙여 넣기)"]].concat(known.map((t) => [t.id, `${t.name}${t.mods.length ? ` · ${t.mods.slice(0, 2).join(" / ")}` : ""}${t.batch_id ? ` (묶음 ${t.batch_id})` : ""}`]));
-    return dialog(`묶음 ${b.id}에 서판 붙이기`, {
+    const options = [["", "(아래에 원문 붙여 넣기)"]].concat(known.map((t) => [t.id, `${t.name}${t.mods.length ? ` · ${t.mods.slice(0, 2).join(" / ")}` : ""}${t.batch_id ? ` (${label({ id: t.batch_id, name: t.batch_name })})` : ""}`]));
+    return dialog(`${label(b)}에 서판 붙이기`, {
       text: "전에 등록한 서판을 고르거나, 게임에서 서판에 마우스를 올리고 Ctrl+C로 복사한 원문을 붙여 넣습니다.",
       ok: "붙이기",
       fields: [
@@ -375,7 +389,7 @@
     const move = button("다른 묶음으로", () => dialog("다른 묶음으로 옮기기", {
       text: others.length ? "같은 리그의 닫힌 묶음으로 옮깁니다." : "옮길 수 있는 닫힌 묶음이 없습니다.",
       ok: "옮기기",
-      fields: others.length ? [{ name: "batch", label: "옮길 묶음", options: others.slice().reverse().map((x) => [x.id, `묶음 ${x.id} · ${stamp(x.started_at)} · 판 ${x.run_count}`]) }] : [],
+      fields: others.length ? [{ name: "batch", label: "옮길 묶음", options: others.slice().reverse().map((x) => [x.id, `${label(x)} · ${stamp(x.started_at)} · 판 ${x.run_count}`]) }] : [],
       submit: (v) => (v.batch ? call("run.move", { run: r.id, batch: v.batch }) : Promise.resolve(null)),
     }));
     move.disabled = move.disabled || !others.length;
@@ -593,6 +607,11 @@
     notify(text, editId) {
       if (ctx) showToast(text, editId);
     },
+    /** 고른 묶음의 제목 옆 [이름 바꾸기]. 붙이지 않을 화면이면 null */
+    nameButton(b, c) {
+      ctx = c;
+      return api() ? button("이름 바꾸기", () => renameBatch(b), "btn-quiet") : null;
+    },
     // 목록 카드·판 줄 끝: (줄) -> [삭제] 단추나 null. 붙이지 않을 화면이면 null. 지금 고른 묶음을 지우면 기록의 첫 묶음으로,
     // 고른 판을 지우면 그 묶음으로 간다(지운 것의 주소에 남아 '찾는 기록이 없습니다'가 되지 않게).
     // 기록 중인 묶음과 맵 안의 판에는 단추를 두지 않는다(고치기 단추와 같은 규칙, 서버도 거절한다)
@@ -601,7 +620,7 @@
       if (!api()) return null;
       if (view === "batches") {
         return (b) => (b.status === "open" ? null
-          : rowButton(`묶음 ${b.id} 삭제`, () => deleteBatch(b, b.run_count + b.skipped_count + b.unanalyzed_runs,
+          : rowButton(`${label(b)} 삭제`, () => deleteBatch(b, b.run_count + b.skipped_count + b.unanalyzed_runs,
             c.selected().batch === b.id ? c.recordsHref(res.league) : null)));
       }
       if (view === "batch") {

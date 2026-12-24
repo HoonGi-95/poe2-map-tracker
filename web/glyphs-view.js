@@ -1,134 +1,434 @@
-/* 글자 모양(#/glyphs): 칸의 개수 숫자와 등급 표시를 읽을 기준 모양을 이 PC의 캡처로 만든다.
- * 사용자 결정 2026-12-09, 2026-12-11.
+/* 숫자 알려 주기(#/glyphs): 칸 왼쪽 위의 개수를 읽을 숫자 모양을 이 PC의 캡처로 익힌다. 사용자 결정 2026-12-11, 2026-12-24.
  *
- * 흐름(편집 서버로 열었을 때만, api.editing):
- * 1. 이미 찍어 둔 보상 캡처에서 개수 자리(왼쪽 위)나 등급 표시 자리(오른쪽 아래)에 글자가 있어 보이는 칸을 서버가 찾는다
- *    (tracker/marks_learn.py scan). 화면을 새로 캡처하지 않는다.
- * 2. 사용자가 칸마다 보이는 숫자(와 등급 표시)를 적는다. 0~9를 모두 한 번 이상 볼 때까지 "아직 못 본 숫자"를 알린다.
- *    답을 적으면 아직 답이 없는 칸들을 다시 줄 세운다: 아직 이름이 붙지 않은 모양이 든 칸이 앞으로.
- * 3. [만들기]: 서버가 만들고, 답한 칸을 새 모양으로 다시 읽어 견준다. 틀리게 읽은 칸이나 견본 문제가 있으면 저장하지 않는다.
- *    저장하면 다른 칸을 읽은 결과를 보여 준다(눈으로 확인). 미뤄 둔 캡처는 [통계]를 다시 열면 분석한다.
+ * 흐름(편집 서버로 열었을 때만, api.editing). 화면을 새로 캡처하지 않는다.
+ * 1. 첫 화면: 왜 하는지와 칸 하나의 예.
+ * 2. 한 칸씩 묻기: 아직 모르는 모양이 가장 많이 든 칸부터(plan). 0~9를 두 칸씩 봤거나 물어볼 칸이 없으면 끝낸다.
+ * 3. 서버가 익히고(tracker/marks_learn.py make) 답한 칸을 다시 읽어 본다. 잘못 친 것 같은 칸(doubts)만 되묻는다.
+ *    저장되면 서버가 미룬 캡처의 계산을 따로 프로세스로 띄우고, 화면은 도는 동안만 진행을 묻는다.
+ * 숫자가 다 모이지 않아도 저장한다. 없는 숫자가 든 칸은 '모름'이 된다.
+ * 칸 크기(px), 만든 모양, 모양 없이 분석, 지우기는 맨 아래 [자세히] 안에만 둔다.
  * 화면에 넣는 글자는 모두 textContent로 넣는다.
  */
 (function () {
   "use strict";
 
-  const ZOOM = 3;               // 글자 자리를 키워 보이는 배율
-  const DIGITS = "0123456789";
+  const TITLE = "숫자 알려 주기";
+  const DIGITS = "0123456789".split("");
+  const POLL_MS = 1000;           // 계산이 도는 동안만
+  const GIVE_UP = 2;              // 같은 모양을 이만큼 건너뛰면 더 묻지 않는다
 
-  // short: 지난 [만들기]에서 견본을 쓰지 못해 빠진 숫자, unusable: 그때 글자를 가르지 못한 칸(모양 이름 붙이기에서 뺀다)
-  const state = { answers: new Map(), result: null, cell: null, short: new Set(), unusable: new Set() };
   const key = (c) => `${c.capture_id}|${c.row}|${c.col}`;
+  // answers: 칸 -> {count, sure}. trail: 물어본 차례(이전 칸으로 돌아갈 때). fresh: 전에 익힌 것을 버리고 처음부터
+  const blank = () => ({ cell: null, step: "intro", answers: new Map(), skipped: new Set(), trail: [], at: null, fresh: false, result: null, doubt: 0 });
+  let state = blank();
+
+  // ---- 무엇을 물을지
+
+  // 이미 익힌 숫자(전에 익힌 것과 이번에 친 것)
+  function learned(res) {
+    const out = new Set(state.fresh ? [] : res.learned);
+    for (const a of state.answers.values()) for (const ch of a.count) out.add(ch);
+    return out;
+  }
+
+  // 숫자마다 두 칸에서 본다: 한 칸에서만 보면 잘못 친 것을 알아낼 길이 없다(두 칸이면 모양이 서로 어긋나 서버가 되묻는다)
+  const TWICE = 2;
+
+  // 다음에 물을 칸과 앞으로 물을 칸 수 어림. 아직 모르는 모양이 많은 칸부터, 그다음은 한 번만 본 숫자가 든 칸.
+  // 같으면 다른 칸에도 자주 나오는 모양이 든 칸(아이콘 조각은 한 번만 나온다)
+  function plan(res) {
+    const known = learned(res), missing = DIGITS.filter((d) => !known.has(d));
+    const seen = new Map(), name = new Map(), passed = new Map(), often = new Map();
+    const add = (map, k) => map.set(k, (map.get(k) || 0) + 1);
+    if (!state.fresh) for (const d of res.learned) seen.set(d, TWICE);
+    for (const a of state.answers.values()) for (const d of new Set(a.count)) add(seen, d);
+    for (const c of res.cells) {
+      const a = state.answers.get(key(c));
+      for (const s of new Set(c.shapes)) add(often, s);
+      // 조각 수와 숫자 수가 다르면(글자가 닿음) 어느 조각이 무슨 숫자인지 몰라 물어본 것으로만 친다
+      if (a) c.shapes.forEach((s, i) => { if (a.count.length === c.shapes.length) name.set(s, a.count[i]); else passed.set(s, GIVE_UP); });
+      else if (state.skipped.has(key(c))) new Set(c.shapes).forEach((s) => add(passed, s));
+    }
+    const id = (s) => name.get(s) || s;
+    const need = (s) => {
+      const n = seen.get(id(s)) || 0;
+      if (n) return n < TWICE ? 0.5 : 0;
+      return missing.length && (passed.get(s) || 0) < GIVE_UP ? 1 : 0;
+    };
+    const asked = new Set([...state.answers.keys(), ...state.skipped]);
+    const pick = () => {
+      let found = null, top = 0;
+      for (const c of res.cells) {
+        if (asked.has(key(c))) continue;
+        const useful = [...new Set(c.shapes)].filter(need);
+        if (!useful.length) continue;
+        const score = useful.reduce((n, s) => n + need(s), 0) + 0.1 * useful.reduce((n, s) => n + Math.min(often.get(s), 5), 0) / useful.length;
+        if (score > top) { top = score; found = c; }
+      }
+      return found;
+    };
+    const next = pick(), most = TWICE * missing.length + DIGITS.filter((d) => seen.get(d) === 1).length;
+    let left = 0;
+    for (let c = next; c && left < most; c = pick()) {
+      left += 1;
+      asked.add(key(c));
+      new Set(c.shapes.map(id)).forEach((k) => add(seen, k));
+    }
+    return { next, left, missing };
+  }
+
+  // ---- 화면
 
   async function render(ctx) {
     const { h } = ctx;
     const editing = ctx.api.editing && window.TrackerEdit && window.TrackerEdit.alive() ? ctx.api.editing : null;
-    window.TrackerAPI.title("글자 모양 익히기");
-    const head = h("div", { class: "view-head" }, ctx.todoLink(), h("h2", { tabindex: "-1", text: "글자 모양 익히기" }));
-    const intro = h("div", { class: "notice" },
-      h("p", { text: "보상 칸 왼쪽 위의 개수(숫자)와 오른쪽 아래의 등급 표시(II, XVII 등)를 읽으려면 이 PC의 화면에서 본 글자 모양이 필요합니다. "
-        + "이미 찍어 둔 보상 캡처의 칸에 보이는 숫자를 적어 주면 그 칸에서 글자 모양을 만듭니다. 화면을 새로 캡처하지 않습니다." }),
-      h("p", { class: "muted small", text: "해상도를 바꿔 칸 크기가 달라지면 다시 만들어야 합니다. 만든 모양은 이 PC의 데이터 폴더에만 저장됩니다." }));
+    window.TrackerAPI.title(TITLE);
+    const head = h("div", { class: "view-head" }, ctx.todoLink(), h("h2", { tabindex: "-1", text: TITLE }));
     const status = await ctx.api.marks();
     if (!ctx.alive()) return;
-    const parts = [head, intro, statusBlock(ctx, status)];
     if (!editing) {
-      parts.push(h("p", { class: "notice warn", text: ctx.api.mode === "http"
-        ? "편집 서버가 응답하지 않아 만들 수 없습니다. 오버레이의 [통계]로 다시 여세요."
-        : "글자 모양은 오버레이의 [통계]로 연 편집 화면(이 PC 안의 편집 서버)에서 만듭니다." }));
-      ctx.main.replaceChildren(...parts);
+      ctx.main.replaceChildren(head, h("p", { class: "notice warn", text: ctx.api.mode === "http"
+        ? "통계 창이 프로그램과 이어져 있지 않습니다. 오버레이의 [통계]로 다시 여세요." : "이 화면은 보기만 합니다. 오버레이의 [통계]로 연 화면에서 할 수 있습니다." }));
       return;
     }
-    parts.push(...withoutBlocks(ctx, editing, status));
-    const loading = h("p", { class: "muted", role: "status", text: "캡처에서 글자가 있어 보이는 칸을 찾는 중… (캡처 수에 따라 몇 초)" });
-    ctx.main.replaceChildren(...parts, loading);
-    // 받은 뒤에는 본문 전체를 다시 넣는다. app.js route의 "불러오는 중…"(slow)은 본문이 이미 바뀌었으면 덮지 않는다
+    ctx.main.replaceChildren(head, h("p", { class: "muted", role: "status", text: "캡처에서 숫자가 찍힌 칸을 찾는 중입니다… (몇 초)" }));
     let res;
     try {
       res = await editing.marksCells(state.cell || undefined);
     } catch (err) {
-      if (!ctx.alive()) return;
-      ctx.main.replaceChildren(...parts, h("p", { class: "notice crit", text: err.message }));
+      if (ctx.alive()) ctx.main.replaceChildren(head, h("p", { class: "notice crit", text: err.message }));
       return;
     }
     if (!ctx.alive()) return;
-    if (state.cell !== res.cell) {
-      state.cell = res.cell;
-      state.answers = new Map();
-      state.result = null;
-      for (const a of res.answers || []) state.answers.set(key(a), { count: a.count || "", mark: a.mark || "" });
+    if (state.cell !== res.cell || state.step === "intro") {
+      state = Object.assign(blank(), { cell: res.cell });
+      load(res);
     }
-    ctx.main.replaceChildren(...parts, workArea(ctx, editing, res));
+    const stage = h("div", { class: "teach" });
+    const more = h("details", { class: "teach-more" }, h("summary", { text: "자세히" }));
+    const view = { ctx, h, editing, res, stage, more, status };
+    ctx.main.replaceChildren(head, stage, more);
+    details(view);
+    show(view);
   }
 
-  // ---- 상태
+  function load(res) {
+    for (const a of res.answers || []) if (a.count) state.answers.set(key(a), { count: String(a.count), sure: false, cell: a });
+  }
 
-  function sourceText(c) {
-    if (c.source === "data") return `이 PC에서 만듦${c.made_at ? ` (${c.made_at})` : ""}`;
-    if (c.source === "program") return "프로그램에 든 것";
-    return "없음";
+  function show(v) {
+    const steps = { intro, ask, saving, doubt, done };
+    v.stage.replaceChildren(...steps[state.step](v).filter(Boolean));
+    const focus = v.stage.querySelector("input") || v.stage.querySelector(".btn-primary");
+    if (focus && state.step !== "intro") focus.focus();
+  }
+
+  function go(v, step) {
+    state.step = step;
+    show(v);
+  }
+
+  const button = (v, text, onclick, cls) => v.h("button", { type: "button", class: cls || "btn", text, onclick });
+
+  // ---- A. 첫 화면
+
+  function intro(v) {
+    const { h, res } = v;
+    if (res.cell === null || res.cell === undefined || (!res.cells.length && !res.learned.length)) {
+      return [v.ctx.parts.emptyState(res.scanned ? "캡처에서 숫자가 찍힌 칸을 찾지 못했습니다." : "아직 캡처가 없습니다.",
+        "맵을 몇 판 돌고 나와 F3으로 보상을 캡처한 뒤 다시 여세요. 여러 개씩 겹치는 아이템(화폐 등)이 있으면 좋습니다.")];
+    }
+    const { next, left, missing } = plan(res);
+    const know = res.learned.length > 0;
+    const start = (fresh) => {
+      if (fresh) Object.assign(state, { fresh: true, answers: new Map() });
+      ask1(v);
+    };
+    if (res.source === "program" || (know && !missing.length)) {
+      return [h("p", { class: "teach-lead", text: "숫자를 이미 다 익혔습니다. 더 할 일이 없습니다." }),
+        h("p", { class: "muted", text: "해상도를 바꿨거나 개수를 자주 틀리면 처음부터 다시 알려 주세요." }),
+        res.cells.length ? h("div", { class: "toolbar" }, button(v, "처음부터 다시 알려 주기", () => start(true))) : null];
+    }
+    if (know && !next) {
+      return [h("p", { class: "teach-lead", text: `${list(missing)}만 아직 모릅니다.` }),
+        h("p", { text: "그 숫자가 찍힌 칸이 아직 캡처에 없습니다. 나오면 요약 화면에서 알려 드립니다. 지금은 할 일이 없습니다." }),
+        h("div", { class: "toolbar" }, button(v, "처음부터 다시 알려 주기", () => start(true)))];
+    }
+    return [h("p", { class: "teach-once", text: know ? "거의 다 됐습니다" : "처음 한 번만" }),
+      h("p", { class: "teach-lead", text: know ? `숫자 ${missing.length}개(${missing.join(", ")})만 더 알려 주세요. 알려 주시면 그 숫자 때문에 '모름'이던 칸을 다시 읽습니다.`
+        : "프로그램은 아이템이 무엇인지는 알아보지만, 몇 개인지는 아직 못 읽습니다. 칸 왼쪽 위에 찍힌 숫자가 어떻게 생겼는지 한 번만 알려 주세요. 그다음부터는 알아서 읽습니다." }),
+      next ? h("div", { class: "teach-example" }, picture(v, next, 4),
+        h("p", { text: "노란 테두리 안의 숫자. 보이는 숫자를 그대로 치면 됩니다." })) : null,
+      h("p", { text: `${res.waiting ? `캡처 ${v.ctx.fmt.int(res.waiting)}장이 계산을 기다리고 있습니다. ` : ""}칸 ${left}개쯤, 1~2분이면 끝납니다.` }),
+      h("div", { class: "toolbar" }, button(v, "시작하기", () => start(false), "btn btn-primary")),
+      h("p", { class: "muted small", text: "왜 직접 알려 줘야 하나요? 숫자 모양은 게임 화면에서 나온 것이라 프로그램에 넣어 나눠 주지 않습니다. 해상도에 따라 모양도 달라서 "
+        + "이 PC의 화면으로 익힙니다. 해상도를 바꾸기 전에는 다시 할 일이 없습니다." })];
+  }
+
+  // ---- B. 한 칸씩 묻기
+
+  function ask1(v) {
+    state.at = plan(v.res).next;
+    if (state.at) go(v, "ask");
+    else if (state.answers.size) save(v);
+    else go(v, "done");
+  }
+
+  function ask(v) {
+    const { h, res } = v;
+    const c = state.at, { left, missing } = plan(res), known = learned(res);
+    const back = state.trail.length > 0;
+    const old = state.answers.get(key(c));
+    const input = h("input", { id: "teach-input", type: "text", inputmode: "numeric", autocomplete: "off", spellcheck: "false", maxlength: "4",
+      class: "teach-input" });
+    input.value = old ? old.count : "";
+    const hint = h("p", { class: "small teach-hint", role: "status", "aria-live": "polite" });
+    const next = () => {
+      const count = input.value.trim();
+      if (!/^[1-9][0-9]{0,3}$/.test(count)) {
+        hint.textContent = count ? "보이는 숫자만 치세요(1~9999)." : "숫자를 치거나, 안 보이면 [숫자가 없거나 잘 안 보여요]를 누르세요.";
+        input.focus();
+        return;
+      }
+      state.answers.set(key(c), { count, sure: false, cell: c });
+      state.skipped.delete(key(c));
+      state.trail.push(c);
+      ask1(v);
+    };
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); next(); } });
+    return [h("p", { class: "teach-count", text: `${state.trail.length + 1}번째 칸${left > 1 ? ` · 앞으로 ${left - 1}칸쯤` : " · 마지막 칸"}` }),
+      h("div", { class: "teach-ask" }, picture(v, c, 6),
+        h("div", { class: "teach-form" },
+          h("label", { for: "teach-input", class: "teach-q", text: "노란 테두리 안의 숫자는?" }), input, hint,
+          h("div", { class: "toolbar" }, button(v, "다음 (Enter)", next, "btn btn-primary"),
+            button(v, "숫자가 없거나 잘 안 보여요", () => {
+              state.answers.delete(key(c));
+              state.skipped.add(key(c));
+              state.trail.push(c);
+              ask1(v);
+            })),
+          h("div", { class: "toolbar" }, back ? button(v, "이전 칸", () => { state.at = state.trail.pop(); state.skipped.delete(key(state.at)); show(v); }, "btn btn-quiet btn-small") : null,
+            state.answers.size ? button(v, "여기까지만 하고 계산하기", () => save(v), "btn btn-quiet btn-small") : null))),
+      h("div", { class: "teach-digits" }, h("span", { class: "muted small", text: "지금까지 익힌 숫자" }),
+        h("ul", null, DIGITS.map((d) => h("li", { class: known.has(d) ? "is-known" : null, "aria-label": `${d} ${known.has(d) ? "익힘" : "아직"}`, text: d })))),
+      missing.length && known.size ? h("p", { class: "muted small", text: `${list(missing)} 남았습니다. 남은 숫자가 있을 만한 칸을 먼저 보여 드립니다.` })
+        : !missing.length ? h("p", { class: "muted small", text: "0부터 9까지 다 나왔습니다. 잘못 친 것이 없는지 보려고 한 번만 나온 숫자를 한 칸씩 더 봅니다." }) : null];
+  }
+
+  // "7, 8, 9가" / "3이": 받침에 맞춰
+  const list = (digits) => `${digits.join(", ")}${"013678".includes(digits[digits.length - 1]) ? "이" : "가"}`;
+  const topic = (digits) => `${digits.join(", ")}${"013678".includes(digits[digits.length - 1]) ? "은" : "는"}`;
+  const and = (digits) => digits.join(", ");
+
+  // ---- 익히기
+
+  async function save(v) {
+    go(v, "saving");
+    const answers = [...state.answers.values()].map((a) => ({ capture_id: a.cell.capture_id, row: a.cell.row, col: a.cell.col, count: a.count, sure: a.sure }));
+    try {
+      state.result = await v.editing.marksMake(state.cell, answers, state.fresh);
+    } catch (err) {
+      state.result = { error: err.message };
+    }
+    state.doubt = 0;
+    if (state.result.saved) {
+      if (v.ctx.forget) v.ctx.forget();     // 다른 화면의 안내도 다시 받게
+      try { v.status = await v.ctx.api.marks(); } catch (err) { /* 상태 표만 옛것으로 남는다 */ }
+    }
+    if (!v.ctx.alive()) return;
+    go(v, (state.result.doubts || []).length ? "doubt" : "done");
+    details(v);
+  }
+
+  const saving = (v) => [v.h("p", { class: "teach-lead", role: "status", text: "알려 주신 숫자를 익히는 중입니다…" })];
+
+  // 잘못 친 것 같은 칸만 다시 보여 준다
+  function doubt(v) {
+    const { h } = v;
+    const d = state.result.doubts[state.doubt];
+    const c = v.res.cells.find((x) => key(x) === key(d)) || d;
+    const a = state.answers.get(key(d));
+    const on = () => {
+      state.doubt += 1;
+      if (state.doubt < state.result.doubts.length) show(v);
+      else save(v);
+    };
+    const input = h("input", { id: "teach-input", type: "text", inputmode: "numeric", autocomplete: "off", maxlength: "4", class: "teach-input" });
+    input.value = a.count;
+    const fix = () => {
+      const count = input.value.trim();
+      if (!/^[1-9][0-9]{0,3}$/.test(count)) { input.focus(); return; }
+      a.count = count;
+      a.sure = true;        // 다시 보고 친 것이다. 두 번 묻지 않는다
+      on();
+    };
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); fix(); } });
+    const form = h("div", { class: "teach-form", hidden: true }, h("label", { for: "teach-input", class: "teach-q", text: "노란 테두리 안의 숫자는?" }), input,
+      h("div", { class: "toolbar" }, button(v, "다음 (Enter)", fix, "btn btn-primary")));
+    const choice = h("div", { class: "toolbar" },
+      button(v, `${josa(d.answer)} 맞아요`, () => { a.sure = true; on(); }, "btn btn-primary"),
+      button(v, "고칠게요", () => { form.hidden = false; choice.hidden = true; input.focus(); input.select && input.select(); }));
+    return [h("p", { class: "teach-count", text: "한 번만 더 봐 주세요" }),
+      h("div", { class: "teach-ask" }, picture(v, c, 6), h("div", { class: "teach-form" },
+        h("p", { class: "teach-q", text: `${d.answer}${"013678".includes(d.answer.slice(-1)) ? "이라고" : "라고"} 치셨는데 ${d.read}처럼 보입니다. 맞게 치셨나요?` }), choice, form))];
+  }
+  const josa = (n) => `${n}${"013678".includes(String(n).slice(-1)) ? "이" : "가"}`;
+
+  // ---- C. 끝났을 때
+
+  function done(v) {
+    const { h } = v, r = state.result;
+    if (!r || r.error || !r.saved) {
+      return [h("p", { class: "notice warn", text: r && r.error ? r.error
+        : "아직 숫자를 하나도 익히지 못했습니다. 배경이 어두운 칸의 숫자를 몇 개 더 알려 주시거나, 보상을 몇 번 더 캡처한 뒤 다시 해 주세요." }),
+      h("div", { class: "toolbar" }, button(v, "처음부터 다시", () => { state = Object.assign(blank(), { cell: state.cell, fresh: true }); show(v); }))];
+    }
+    const work = h("p", { class: "teach-lead", role: "status", "aria-live": "polite", text: "숫자를 익혔습니다. 캡처를 계산하는 중입니다…" });
+    const see = h("a", { class: "btn btn-primary", href: "#/", text: "결과 보기", hidden: true });
+    follow(v, work, see);
+    const more = plan(v.res).next;
+    return [work,
+      r.missing.length ? h("p", { text: `${topic(r.missing)} ${r.dropped.length ? "아직 익히지 못했습니다" : "캡처에 아직 나오지 않았습니다"}. ${and(r.missing)}${r.missing.length > 1 ? " 가운데 하나라도" : josa(r.missing[0]).slice(1)} 든 칸은 그때까지 '모름'으로 둡니다. 나중에 나오면 요약 화면에서 알려 드립니다.` })
+        : h("p", { text: "0부터 9까지 다 익혔습니다. 다음 캡처부터는 알아서 읽습니다." }),
+      h("div", { class: "toolbar" }, see, r.missing.length && more ? button(v, "숫자 더 알려 주기", () => ask1(v)) : null)];
+  }
+
+  async function follow(v, line, see) {
+    const int = v.ctx.fmt.int;
+    for (;;) {
+      let w;
+      try {
+        w = await v.editing.marksWork();
+      } catch (err) {
+        w = { state: "failed" };
+      }
+      if (!v.ctx.alive() || state.step !== "done") return;
+      if (w.state === "running") {
+        if (w.total) line.textContent = `숫자를 익혔습니다. 캡처를 계산하는 중입니다… ${int(w.done)}/${int(w.total)}장`;
+        await new Promise((r) => setTimeout(r, POLL_MS));
+        continue;
+      }
+      if (v.ctx.forget) v.ctx.forget();
+      see.hidden = false;
+      const n = w.captures || 0, again = w.again || 0;
+      line.textContent = w.state === "done"
+        ? `다 됐습니다. ${n ? `캡처 ${int(n)}장을 계산했습니다.` : again ? `전에 읽지 못한 칸을 캡처 ${int(again)}장에서 다시 읽었습니다.` : "기다리던 캡처는 없습니다."}`
+        : w.state === "map" ? "숫자를 익혔습니다. 지금은 맵 안이라 계산을 미룹니다. 은신처에서 [통계]를 누르면 계산합니다."
+          : w.state === "data" ? "숫자를 익혔습니다. 아이템 데이터를 아직 받지 못해 계산을 미룹니다. 다 받은 뒤 [통계]를 누르면 계산합니다."
+            : w.state === "idle" ? "숫자를 익혔습니다. 은신처에서 [통계]를 누르면 계산합니다."
+              : "숫자를 익혔습니다. 다만 캡처를 계산하지 못했습니다. 은신처에서 [통계]를 누르면 다시 계산합니다.";
+      return;
+    }
+  }
+
+  // ---- 그림: 칸 전체를 키우고 숫자 자리에 노란 테두리
+
+  function picture(v, c, zoom) {
+    const box = crop(v.h, v.res.captures[String(c.capture_id)], c, [0, 0, v.res.cell, v.res.cell], zoom, "숫자가 찍힌 칸");
+    if (c.box) {
+      const [x0, y0, x1, y1] = c.box, frame = v.h("span", { class: "teach-frame", "aria-hidden": "true" });
+      for (const [name, n] of [["left", x0 - 1], ["top", y0 - 1], ["width", x1 - x0 + 2], ["height", y1 - y0 + 2]]) frame.style.setProperty(name, `${n * zoom}px`);
+      box.append(frame);
+    }
+    return box;
+  }
+
+  // 캡처 이미지에서 칸의 일부(area: 칸 기준 [x0, y0, x1, y1])를 zoom배로 보인다(브라우저가 이미지를 키워 그릴 뿐)
+  function crop(h, cap, c, area, zoom, label) {
+    const box = h("span", { class: "glyph-crop", role: "img", "aria-label": label });
+    const [x0, y0, x1, y1] = area;
+    box.style.setProperty("width", `${(x1 - x0) * zoom}px`);
+    box.style.setProperty("height", `${(y1 - y0) * zoom}px`);
+    const none = () => { box.replaceChildren(); box.classList.add("is-missing"); box.textContent = "그림 없음"; };
+    if (!cap) { none(); return box; }
+    const g = cap.grid;
+    const cx = Math.round(g.x + c.col * g.pitch), cy = Math.round(g.y + c.row * g.pitch);
+    const img = h("img", { src: cap.image_url, alt: "", decoding: "async", width: String(cap.width * zoom), height: String(cap.height * zoom) });
+    img.style.setProperty("left", `${-(cx + x0) * zoom}px`);
+    img.style.setProperty("top", `${-(cy + y0) * zoom}px`);
+    img.addEventListener("error", none);
+    box.append(img);
+    return box;
+  }
+
+  // ---- [자세히]: 칸 크기별 상태, 만든 모양, 지우기, 모양 없이 분석
+
+  function details(v) {
+    const { h, res } = v, r = state.result && state.result.saved ? state.result : null;
+    const parts = [statusBlock(v.ctx, v.status), ...withoutBlocks(v.ctx, v.editing, v.status)];
+    if (r) parts.push(madeBlock(v, r));
+    if (res.source === "data") {
+      const msg = h("p", { class: "small", role: "status" });
+      parts.push(h("div", { class: "toolbar" }, button(v, "익힌 숫자 지우기", async () => {
+        if (!window.confirm("이 PC에서 익힌 숫자를 지울까요? 지운 뒤에 찍는 캡처는 숫자를 다시 알려 줄 때까지 계산을 미룹니다.")) return;
+        try {
+          const out = await v.editing.marksDelete(res.cell);
+          if (window.TrackerEdit) window.TrackerEdit.notify(out.message, null);
+          if (v.ctx.forget) v.ctx.forget();
+          state = blank();
+          await render(v.ctx);
+        } catch (err) {
+          msg.textContent = err.message;
+        }
+      }, "btn btn-danger btn-small"), msg));
+    }
+    v.more.replaceChildren(v.more.firstChild, ...parts);
+  }
+
+  function madeBlock(v, r) {
+    const { h } = v, int = v.ctx.fmt.int, n = r.answered;
+    const box = h("section", { class: "block", "aria-label": "익힌 숫자" }, h("div", { class: "block-head" }, h("h3", { text: "익힌 숫자" })),
+      h("p", { class: "small", text: `알려 준 칸을 다시 읽으니 ${int(n.same)}칸은 같았고 ${int(n.unknown)}칸은 모름입니다.`
+        + (r.dropped.length ? ` ${and(r.dropped)}은(는) 칸마다 모양이 달라 보여 이번에는 쓰지 않았습니다.` : "")
+        + (r.careful ? " 숫자가 다 모이지 않았거나 확인이 덜 된 화면 크기라, 조금이라도 다르면 '모름'으로 둡니다." : "") }));
+    if (r.unusable.length) {
+      box.append(h("p", { class: "small", text: `쓰지 못한 칸 ${r.unusable.length}개` }),
+        h("ul", { class: "glyph-list small" }, r.unusable.map((x) => h("li", { text: `캡처 #${x.capture_id} ${x.row + 1}행 ${x.col + 1}열 · ${x.why}` }))));
+    }
+    box.append(h("div", { class: "glyph-shapes" }, Object.entries(r.glyphs).map(([ch, rows]) =>
+      h("figure", { class: "glyph-shape" }, h("figcaption", { text: `${ch} (${r.samples[ch] || "전에 익힘"})` }), h("pre", { text: rows.map((s) => s.replace(/\./g, "·")).join("\n") })))));
+    if (r.others) {
+      const grid = h("ul", { class: "glyph-others" });
+      for (const x of r.others.cells) {
+        grid.append(h("li", null, crop(h, v.res.captures[String(x.capture_id)], x, [0, 0, v.res.cell, Math.round(v.res.cell * 0.45)], 2, `캡처 #${x.capture_id} ${x.row + 1}행 ${x.col + 1}열의 숫자 자리`),
+          h("span", { class: "small", text: x.count === null ? "모름" : String(x.count) })));
+      }
+      box.append(h("p", { class: "small", text: `알려 주지 않은 칸 ${int(r.others.read + r.others.unknown)}개를 읽은 결과입니다. ${int(r.others.unknown)}개는 모름입니다. 그림과 다르면 처음부터 다시 알려 주세요.` }), grid);
+    }
+    return box;
   }
 
   function statusBlock(ctx, status) {
     const { h } = ctx;
-    const block = h("section", { class: "block", "aria-label": "글자 모양 상태" },
-      h("div", { class: "block-head" }, h("h3", { text: "칸 크기별 상태" })));
-    if (!status || !status.cells || !status.cells.length) {
-      block.append(h("p", { class: "muted small", text: "상태를 알 수 없습니다(통계를 다시 열면 보입니다)." }));
-      return block;
-    }
-    const head = h("tr", null, ["칸 크기", "글자 모양", "캡처", "모양이 없어 분석을 미룬 캡처"].map((t, i) =>
-      h("th", { scope: "col", class: i === 0 || i === 1 ? null : "num", text: t })));
-    const rows = status.cells.map((c) => h("tr", null,
-      h("td", { text: `${c.cell}px${c.setting ? " (지금 설정)" : ""}` }),
-      h("td", null, c.source ? sourceText(c) : h("span", { class: "tag warn", text: c.without ? "없음 · 모양 없이 분석" : "없음" })),
-      h("td", { class: "num", text: ctx.fmt.int(c.captures) }),
-      h("td", { class: "num", text: c.source ? "-" : c.without ? `0 (다음 통계에서 ${ctx.fmt.int(c.waiting)}장 분석)` : ctx.fmt.int(c.waiting) })));
-    block.append(h("div", { class: "table-wrap" }, h("table", { class: "data" },
-      h("caption", { class: "sr", text: "칸 크기별 글자 모양" }), h("thead", null, head), h("tbody", null, rows))));
+    const block = h("section", { class: "block", "aria-label": "칸 크기별 상태" },
+      h("div", { class: "block-head" }, h("h3", { text: "칸 크기별 상태" })),
+      h("p", { class: "muted small", text: "게임 해상도가 다르면 인벤토리 칸의 크기(px)가 다르고, 숫자도 따로 익힙니다." }));
+    if (!status || !status.cells || !status.cells.length) return block;
+    const source = (c) => (c.source === "data" ? `익힘${c.made_at ? ` (${c.made_at})` : ""}` : c.source === "program" ? "프로그램에 든 것"
+      : c.without ? "모양 없이 분석" : "아직");
+    block.append(h("div", { class: "table-wrap" }, h("table", { class: "data" }, h("caption", { class: "sr", text: "칸 크기별 상태" }),
+      h("thead", null, h("tr", null, ["칸 크기", "숫자", "캡처", "기다리는 캡처"].map((t, i) => h("th", { scope: "col", class: i < 2 ? null : "num", text: t })))),
+      h("tbody", null, status.cells.map((c) => h("tr", null, h("td", { text: `${c.cell}px${c.setting ? " (지금 설정)" : ""}` }), h("td", { text: source(c) }),
+        h("td", { class: "num", text: ctx.fmt.int(c.captures) }), h("td", { class: "num", text: ctx.fmt.int(c.waiting) })))))));
     return block;
   }
 
-  // ---- 모양 없이 분석 (사용자 결정 2026-12-11: 미루되, 원하면 개수 모름으로 분석)
-
-  const WITHOUT_WHAT = "아이템 종류는 아이콘으로 알아보고, 개수와 등급 표시(II, III 등)는 '모름'으로 남습니다. "
-    + "개수는 [정리할 것]의 '알아보지 못한 칸'에서 직접 적을 수 있습니다. 등급으로만 갈리는 아이템(상위·완벽한 오브 등)은 아이템도 '모름'이 됩니다.";
+  // 모양 없이 분석 (사용자 결정 2026-12-11: 미루되, 원하면 개수 모름으로 분석)
   // 통계 규칙(report.collect, webdata): 분석이 끝난 판의 맵 시간은 합계에 들고, 개수를 모르는 칸은 가치에서 빠진다
-  const WITHOUT_VALUE = "주의: 개수를 적기 전까지 이 판들은 맵 시간만 들어가고 가치는 0으로 계산되어, 묶음의 시간당 가치와 옵션 비교가 실제보다 낮게 나옵니다"
-    + "(미루는 동안은 '아직 분석 안 된 판'으로 통계에서 빠집니다).";
-  const WITHOUT_VALUE_SHORT = "개수를 적기 전까지 이 판들의 가치는 0으로 계산되어 시간당 가치가 실제보다 낮게 나옵니다.";
-  const WITHOUT_WHEN = "분석은 다음에 통계를 열 때(오버레이의 [통계]) 합니다. 이 칸 크기로 뒤에 찍는 캡처도, 글자 모양을 만들 때까지 같은 방식으로 분석합니다.";
-  const WITHOUT_AFTER = "나중에 글자 모양을 만들면 이 설정은 꺼지고, 그 뒤의 캡처부터 개수를 읽습니다. 이미 모양 없이 분석된 캡처는 저절로 다시 읽히지 않습니다"
-    + "(다시 읽는 길은 명령 창의 stats --reanalyze뿐입니다: 모든 캡처를 다시 분석하고, 손으로 고친 보상 줄은 그대로 둡니다).";
+  const WITHOUT_VALUE = "값이 0으로 나옵니다. 개수를 적기 전까지 이 판들은 맵 시간만 들어가고 가치는 0으로 계산되어, 묶음의 시간당 가치와 옵션 비교가 실제보다 낮게 나옵니다.";
+  const WITHOUT_WHAT = "아이템 종류만 알아보고 개수와 등급은 '모름'으로 남깁니다. 개수는 [정리할 것]의 '알아보지 못한 칸'에서 직접 적을 수 있습니다.";
+  const WITHOUT_WHEN = "은신처에서 다음에 [통계]를 누를 때 분석합니다. 나중에 숫자를 알려 주면 이 설정은 꺼지고, 손대지 않은 모름 칸은 다시 읽습니다.";
 
-  // 글자 모양이 없고 캡처가 있는 칸 크기마다: [모양 없이 분석] 또는 (고른 뒤) [다시 미루기]
   function withoutBlocks(ctx, editing, status) {
     const { h } = ctx;
     if (!status || !status.cells) return [];
     return status.cells.filter((c) => !c.source && c.captures).map((c) => {
-      const box = h("section", { class: "block glyph-without", "aria-label": `칸 ${c.cell}px 모양 없이 분석` });
       const msg = h("p", { class: "small", role: "status" });
-      const btn = h("button", { type: "button", class: "btn btn-small" });
-      if (c.without) {
-        box.append(h("div", { class: "block-head" }, h("h3", { text: `칸 ${c.cell}px: 글자 모양 없이 분석하는 중` })),
-          h("p", { class: "small", text: `${WITHOUT_WHAT} ${c.waiting ? `분석을 기다리는 캡처 ${ctx.fmt.int(c.waiting)}장은 다음에 통계를 열 때 분석합니다. ` : ""}`
-            + "글자 모양을 만들면 이 설정은 저절로 꺼집니다." }),
-          h("p", { class: "small tip-warn", text: WITHOUT_VALUE_SHORT }),
-          h("p", { class: "muted small", text: WITHOUT_AFTER }), h("div", { class: "toolbar glyph-bar" }, btn, msg));
-        btn.textContent = "다시 미루기";
-        btn.title = "이 칸 크기의 새 캡처를 글자 모양을 만들 때까지 다시 미룹니다(이미 분석된 것은 그대로)";
-      } else {
-        box.append(h("div", { class: "block-head" }, h("h3", { text: `칸 ${c.cell}px: 글자 모양 없이 분석하기(선택)` })),
-          h("p", { class: "small", text: `글자 모양을 만들기 어렵다면(다른 해상도 등) 미룬 캡처 ${ctx.fmt.int(c.waiting)}장을 글자 모양 없이 분석할 수 있습니다. ${WITHOUT_WHAT}` }),
-          h("p", { class: "small tip-warn", text: WITHOUT_VALUE }),
-          h("p", { class: "muted small", text: `${WITHOUT_WHEN} ${WITHOUT_AFTER}` }), h("div", { class: "toolbar glyph-bar" }, btn, msg));
-        btn.textContent = "모양 없이 분석";
-      }
+      const btn = h("button", { type: "button", class: "btn btn-small", text: c.without ? "다시 미루기" : "모양 없이 분석" });
       btn.addEventListener("click", async () => {
         const on = !c.without;
-        if (on && !window.confirm(`칸 ${c.cell}px의 캡처를 글자 모양 없이 분석할까요?\n\n${WITHOUT_WHAT}\n\n${WITHOUT_VALUE}\n\n${WITHOUT_WHEN}\n\n${WITHOUT_AFTER}`)) return;
+        if (on && !window.confirm(`칸 ${c.cell}px의 캡처를 숫자를 읽지 않고 분석할까요?\n\n${WITHOUT_VALUE}\n\n${WITHOUT_WHAT}\n\n${WITHOUT_WHEN}`)) return;
         btn.disabled = true;
-        msg.textContent = "저장하는 중…";
         try {
           await editing.marksWithout(c.cell, on);
         } catch (err) {
@@ -136,341 +436,17 @@
           msg.textContent = err.message;
           return;
         }
-        if (window.TrackerEdit) {
-          window.TrackerEdit.notify(on ? `칸 ${c.cell}px은 글자 모양 없이 분석합니다. 다음에 통계를 열 때 분석합니다.`
-            : `칸 ${c.cell}px의 새 캡처는 글자 모양을 만들 때까지 다시 미룹니다.`, null);
-        }
+        if (window.TrackerEdit) window.TrackerEdit.notify(on ? "숫자를 읽지 않고 분석합니다. 다음에 [통계]를 누를 때 합니다." : "새 캡처는 숫자를 알려 줄 때까지 다시 미룹니다.", null);
         if (ctx.forget) ctx.forget();
         render(ctx);
       });
-      return box;
+      return h("section", { class: "block glyph-without", "aria-label": `칸 ${c.cell}px 모양 없이 분석` },
+        h("div", { class: "block-head" }, h("h3", { text: `모양 없이 분석${c.without ? "하는 중" : ""} (칸 ${c.cell}px)` })),
+        h("p", { class: "small tip-warn", text: WITHOUT_VALUE }), h("p", { class: "small", text: WITHOUT_WHAT }),
+        h("p", { class: "muted small", text: WITHOUT_WHEN }), h("div", { class: "toolbar" }, btn, msg));
     });
-  }
-
-  // ---- 답하기
-
-  // 답에서 모양 번호에 글자를 붙인다(조각 수와 답의 글자 수가 같은 칸만). 아직 이름이 없는 모양이 든 칸을 앞으로
-  function labels(cells) {
-    const named = new Map();
-    for (const c of cells) {
-      const a = state.answers.get(key(c));
-      if (!a || state.unusable.has(key(c))) continue;
-      for (const line of ["count", "mark"]) {
-        const text = (a[line] || "").toUpperCase();
-        if (c[line] && text && c[line].shapes.length === text.length) {
-          c[line].shapes.forEach((s, i) => named.set(`${line}:${s}`, text[i]));
-        }
-      }
-    }
-    return named;
-  }
-
-  function score(c, named) {
-    let n = 0;
-    for (const line of ["count", "mark"]) {
-      if (!c[line] || c[line].units > (line === "count" ? 4 : 5)) continue;
-      const fresh = new Set(c[line].shapes.filter((s) => !named.has(`${line}:${s}`)));
-      n += fresh.size * (line === "count" ? 1 : 0.4);
-    }
-    return n;
-  }
-
-  const answered = (c) => { const a = state.answers.get(key(c)); return !!(a && (a.count || a.mark)); };
-
-  // need: 숫자마다 몇 칸에서 봐야 하는지(확인하지 못한 칸 크기는 2. 서버가 답한 칸을 둘로 나눠 서로 읽어 보므로)
-  function seen(need = 1) {
-    const times = new Map(), roman = new Set();
-    for (const a of state.answers.values()) {
-      for (const ch of new Set(a.count || "")) times.set(ch, (times.get(ch) || 0) + 1);
-      for (const ch of (a.mark || "").toUpperCase()) roman.add(ch);
-    }
-    return { digits: new Set([...times].filter(([, n]) => n >= need).map(([ch]) => ch)), roman };
-  }
-
-  function workArea(ctx, editing, res) {
-    const { h } = ctx;
-    const wrap = h("div", { class: "glyph-work" });
-    if (res.cell === null || res.cell === undefined) {
-      wrap.append(ctx.parts.emptyState("보상 캡처가 아직 없습니다.",
-        "맵을 몇 판 돌고 보상을 캡처(F3이나 오버레이의 [캡처])한 뒤 다시 여세요. 숫자가 찍힌 아이템(화폐 등)이 여러 칸에 있으면 좋습니다."));
-      return wrap;
-    }
-    const cells = res.cells.slice();
-    const sub = `칸 ${res.cell}px · 최근 캡처 ${ctx.fmt.int(res.scanned)}장에서 글자가 있어 보이는 칸 ${ctx.fmt.int(cells.length)}개`
-      + (res.unreadable ? ` · 읽지 못한 캡처 ${res.unreadable}장` : "");
-    const progress = h("p", { class: "glyph-progress", role: "status", "aria-live": "polite" });
-    const makeBtn = h("button", { type: "button", class: "btn", text: "만들기" });
-    const resultSlot = h("div", { class: "glyph-result" });
-    const list = h("ol", { class: "glyph-cells" });
-    // 카드의 폭: 그림 셋(칸, 개수 자리, 등급 표시 자리)이 한 줄에 들어가게. 그림은 칸 크기에 따라 커진다
-    const wide = (a) => (a ? (a[2] - a[0]) * ZOOM : 0);
-    list.style.setProperty("--pics", `${res.cell * 2 + wide(res.areas.count) + wide(res.areas.mark) + PICS_EXTRA}px`);
-    const cards = new Map();
-
-    const update = () => {
-      const s = seen(res.strict ? 2 : 1);
-      const missing = [...DIGITS].filter((d) => !s.digits.has(d));
-      const short = [...state.short].filter((d) => s.digits.has(d));
-      const roman = ["I", "V", "X"].filter((r) => !s.roman.has(r));
-      const n = [...state.answers.values()].filter((a) => a.count || a.mark).length;
-      progress.textContent = (missing.length ? (res.strict
-        ? `이 칸 크기(${res.cell}px)는 확인하지 못한 크기라 숫자마다 두 칸 이상에 적어야 합니다. 두 칸에서 아직 못 본 숫자: ${missing.join(", ")}`
-        : `아직 못 본 숫자: ${missing.join(", ")}`)
-        : short.length ? `숫자 ${short.join(", ")}은(는) 적은 칸에서 글자를 가르지 못했습니다. 그 숫자가 든 다른 칸에도 적고 다시 [만들기]`
-          : "숫자 0~9를 모두 봤습니다. [만들기]를 누르세요.")
-        + ` · 답한 칸 ${n}개`
-        + (roman.length === 3 ? " · 등급 표시(선택): 아직 없음" : roman.length ? ` · 등급 표시(선택): ${roman.join(", ")} 아직` : " · 등급 표시 I, V, X 모두 봄");
-      progress.classList.toggle("is-done", !missing.length && !short.length);
-      makeBtn.disabled = missing.length > 0;
-      makeBtn.title = missing.length ? `숫자 ${missing.join(", ")}이(가) 든 칸에도 답해 주세요` : "";
-    };
-
-    // 답이 없는 칸들을 다시 줄 세운다. from 뒤의 것만(사용자가 보고 있는 위쪽 칸은 움직이지 않게)
-    const reorder = (from) => {
-      const named = labels(cells);
-      const nodes = [...list.children];
-      const start = from ? nodes.indexOf(from) + 1 : 0;
-      const tail = nodes.slice(start);
-      const done = tail.filter((li) => answered(li.cell));
-      const rest = tail.filter((li) => !answered(li.cell)).sort((a, b) => score(b.cell, named) - score(a.cell, named));
-      for (const li of [...done, ...rest]) list.append(li);
-    };
-
-    for (const c of cells) {
-      const li = card(ctx, res, c, () => { update(); });
-      li.cell = c;
-      cards.set(key(c), li);
-      list.append(li);
-    }
-    // 처음: 이미 답한 칸(다시 만들 때 채운 것)을 앞에, 나머지는 새 모양이 많은 순
-    {
-      const named = labels(cells);
-      const nodes = [...list.children];
-      nodes.sort((a, b) => (answered(b.cell) - answered(a.cell)) || (score(b.cell, named) - score(a.cell, named)));
-      for (const li of nodes) list.append(li);
-    }
-    list.addEventListener("change", (e) => {
-      const li = e.target.closest("li");
-      if (li) reorder(li);
-    });
-    list.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" || !e.target.matches("input")) return;
-      e.preventDefault();
-      const li = e.target.closest("li");
-      e.target.dispatchEvent(new Event("change", { bubbles: true }));
-      const next = li && li.nextElementSibling;
-      const input = next && next.querySelector("input");
-      if (input) input.focus();
-    });
-
-    makeBtn.addEventListener("click", async () => {
-      makeBtn.disabled = true;
-      resultSlot.replaceChildren(h("p", { class: "muted", role: "status", text: "만드는 중… 답한 칸과 다른 칸을 새 모양으로 읽어 봅니다(몇 초)." }));
-      const answers = cells.filter(answered).map((c) => {
-        const a = state.answers.get(key(c));
-        return { capture_id: c.capture_id, row: c.row, col: c.col, count: a.count || null, mark: (a.mark || "").toUpperCase() || null };
-      });
-      try {
-        const out = await editing.marksMake(res.cell, answers);
-        state.result = out;
-        state.short = new Set(out.missing.count);
-        state.unusable = new Set(out.unusable.map(key));
-        reorder(null);
-        resultSlot.replaceChildren(resultView(ctx, res, out, cards));
-        if (out.saved) {     // 위의 상태 표와 '모양 없이 분석' 상자를 새로(다시 그리면 답한 칸이 흐트러지므로 그것만).
-          // 다른 화면의 안내 줄도 다시 받게
-          if (ctx.forget) ctx.forget();
-          const fresh = await ctx.api.marks().catch(() => null);
-          const old = ctx.main.querySelector('[aria-label="글자 모양 상태"]');
-          if (fresh && old && ctx.alive()) {
-            old.replaceWith(statusBlock(ctx, fresh));
-            // 모양을 저장한 칸 크기의 [모양 없이 분석] 상자는 이제 없어야 한다(withoutBlocks는 모양이 없는 칸 크기만 그린다)
-            const boxes = [...ctx.main.querySelectorAll(".glyph-without")];
-            const next = withoutBlocks(ctx, editing, fresh);
-            if (boxes.length) boxes[0].before(...next);
-            boxes.forEach((b) => b.remove());
-          }
-        }
-        if (out.saved && window.TrackerEdit) window.TrackerEdit.notify(`칸 ${res.cell}px 글자 모양을 저장했습니다.`, null);
-      } catch (err) {
-        resultSlot.replaceChildren(h("p", { class: "notice crit", text: err.message }));
-      } finally {
-        update();
-      }
-      resultSlot.scrollIntoView({ block: "nearest" });
-    });
-
-    const bar = h("div", { class: "actions glyph-bar" }, makeBtn);
-    if (res.source === "data") {
-      const del = h("button", { type: "button", class: "btn btn-danger btn-small", text: "이 PC에서 만든 글자 모양 지우기" });
-      del.addEventListener("click", async () => {
-        if (!window.confirm(`칸 ${res.cell}px 글자 모양을 지웁니다. 지운 뒤 새로 분석하는 캡처는 다시 만들 때까지 분석을 미룹니다.`)) return;
-        try {
-          const out = await editing.marksDelete(res.cell);
-          if (window.TrackerEdit) window.TrackerEdit.notify(out.message, null);
-          if (ctx.forget) ctx.forget();
-          state.cell = null;
-          await render(ctx);
-        } catch (err) {
-          resultSlot.replaceChildren(h("p", { class: "notice crit", text: err.message }));
-        }
-      });
-      bar.append(del);
-    }
-
-    if (!cells.length) {
-      wrap.append(ctx.parts.emptyState("글자가 있어 보이는 칸을 찾지 못했습니다.",
-        "숫자가 찍힌 아이템(화폐 등)이 있는 보상을 캡처한 뒤 다시 여세요. 보상을 읽을 칸이 맞게 정해졌는지도 설정에서 확인하세요."));
-      return wrap;
-    }
-    wrap.append(
-      h("section", { class: "block", "aria-label": "칸에 보이는 글자 적기" },
-        h("div", { class: "block-head" }, h("h3", { text: "칸에 보이는 글자 적기" }), h("p", { class: "muted small", text: sub })),
-        h("p", { class: "small", text: "칸마다 왼쪽 위의 숫자를 그대로 적으세요(예: 34). 오른쪽 아래에 II, XVII 같은 표시가 보이면 그것도 적으면 좋습니다(선택). "
-          + "글자가 아니거나 잘 안 보이면 비워 두세요. Enter를 누르면 다음 칸으로 갑니다. 아직 못 본 숫자가 있을 법한 칸이 앞에 옵니다." }),
-        progress, bar, resultSlot, list));
-    update();
-    return wrap;
-  }
-
-  const PICS_EXTRA = 44;      // 그림의 테두리(2px씩 셋), 사이(8px씩 둘), 카드의 여백과 테두리(18px)와 남는 자리
-
-  // 칸 하나: 칸 전체(작게)와 글자 자리(크게), 답 칸
-  function card(ctx, res, c, onInput) {
-    const { h } = ctx;
-    const cap = res.captures[String(c.capture_id)];
-    const a = state.answers.get(key(c)) || { count: "", mark: "" };
-    const where = `${c.row + 1}행 ${c.col + 1}열`;
-    const li = h("li", { class: "glyph-card" });
-    const pics = h("div", { class: "glyph-pics" }, crop(h, cap, c, [0, 0, res.cell, res.cell], 2, res.cell));
-    const inputs = h("div", { class: "glyph-inputs" });
-    const field = (line, label, placeholder, pattern) => {
-      const id = `g-${line}-${key(c).replace(/\|/g, "-")}`;
-      const input = h("input", { id, type: "text", inputmode: line === "count" ? "numeric" : "text", autocomplete: "off", spellcheck: "false",
-        class: "glyph-input", maxlength: line === "count" ? "4" : "5", placeholder, pattern, "aria-label": `${where} 칸의 ${label}` });
-      input.value = a[line] || "";
-      input.addEventListener("input", () => {
-        const cur = state.answers.get(key(c)) || { count: "", mark: "" };
-        cur[line] = input.value.trim();
-        state.answers.set(key(c), cur);
-        li.classList.toggle("is-answered", answered(c));
-        onInput();
-      });
-      return h("label", { class: "glyph-field", for: id }, h("span", { class: "small muted", text: label }), input);
-    };
-    if (c.count) {
-      pics.append(crop(h, cap, c, res.areas.count, ZOOM, res.cell, "개수 자리"));
-      inputs.append(field("count", "개수", "숫자", "[0-9]*"));
-    }
-    if (c.mark) {
-      pics.append(crop(h, cap, c, res.areas.mark, ZOOM, res.cell, "등급 표시 자리"));
-      inputs.append(field("mark", "등급 표시", "예: II", "[IVXivx]*"));
-    }
-    li.append(pics, inputs, h("span", { class: "muted small", text: `캡처 #${c.capture_id} · ${where}` }));
-    li.classList.toggle("is-answered", answered(c));
-    return li;
-  }
-
-  // 캡처 이미지에서 칸의 일부(area: 칸 기준 [x0, y0, x1, y1])를 zoom배로 보인다(브라우저가 이미지를 키워 그릴 뿐)
-  function crop(h, cap, c, area, zoom, cellSize, label) {
-    const box = h("span", { class: "glyph-crop", "aria-hidden": label ? null : "true", role: label ? "img" : null, "aria-label": label || null });
-    const [x0, y0, x1, y1] = area;
-    box.style.setProperty("width", `${(x1 - x0) * zoom}px`);
-    box.style.setProperty("height", `${(y1 - y0) * zoom}px`);
-    if (!cap) {
-      box.classList.add("is-missing");
-      box.textContent = "그림 없음";
-      return box;
-    }
-    const g = cap.grid;
-    const cx = Math.round(g.x + c.col * g.pitch), cy = Math.round(g.y + c.row * g.pitch);
-    const img = h("img", { src: cap.image_url, alt: "", loading: "lazy", decoding: "async",
-      width: String(cap.width * zoom), height: String(cap.height * zoom) });
-    img.style.setProperty("left", `${-(cx + x0) * zoom}px`);
-    img.style.setProperty("top", `${-(cy + y0) * zoom}px`);
-    img.addEventListener("error", () => { box.replaceChildren(); box.classList.add("is-missing"); box.textContent = "그림 없음"; });
-    box.append(img);
-    return box;
-  }
-
-  // ---- 만든 결과
-
-  function resultView(ctx, res, out, cards) {
-    const { h } = ctx;
-    const box = h("div", { class: "glyph-result-body" });
-    const n = out.answered;
-    const line = `답한 칸을 새 모양으로 다시 읽으니 ${ctx.fmt.int(n.same + n.unknown + n.wrong)}칸 중 ${ctx.fmt.int(n.same)}칸이 답과 같았고, `
-      + `${ctx.fmt.int(n.unknown)}칸은 모름, ${ctx.fmt.int(n.wrong)}칸은 다르게 읽었습니다(${out.seconds}초).`;
-    if (out.saved) {
-      box.append(h("p", { class: "notice" }, h("strong", { text: "저장했습니다. " }), line,
-        out.waiting ? ` 분석을 기다리는 캡처 ${ctx.fmt.int(out.waiting)}장은 오버레이의 [통계]를 다시 누르면 분석합니다.` : "",
-        out.without_off ? " 이 칸 크기의 '모양 없이 분석' 설정은 껐습니다(이미 모양 없이 분석된 캡처는 그대로입니다)." : ""));
-    } else {
-      const why = [];
-      if (out.missing.count.length) why.push(`숫자 ${out.missing.count.join(", ")}의 견본이 없습니다(그 숫자를 적은 칸을 쓰지 못했을 수 있습니다. 아래 '쓰지 못한 칸')`);
-      for (const p of out.problems) {
-        if (p.why === "conflict") why.push(`'${p.letters}'를 적은 칸들의 글자 모양이 서로 많이 다릅니다. '${p.letters}'를 적은 칸의 답을 확인하세요`);
-        else why.push(`'${p.letters[0]}'와 '${p.letters[1]}'의 모양이 거의 같습니다. 둘 중 하나를 적은 칸의 답을 확인하세요`);
-      }
-      if (n.wrong) why.push(`답한 칸 ${n.wrong}개를 답과 다르게 읽었습니다(아래 목록)`);
-      if (out.crossed && out.crossed.short && !out.crossed.wrong) {
-        why.push(`칸 ${res.cell}px는 아직 실제 화면으로 확인하지 못한 크기라 더 엄하게 봅니다. 답한 칸을 둘로 나눈 어느 쪽에도 0~9가 다 있어야 합니다. `
-          + "숫자마다 두 칸 이상에 적고 다시 [만들기]를 누르세요(캡처가 모자라면 보상을 몇 번 더 캡처한 뒤)");
-      }
-      if (out.crossed && out.crossed.wrong) {
-        why.push(`답한 칸의 절반으로 만든 모양이 나머지 절반 중 ${out.crossed.wrong}칸을 답과 다르게 읽었습니다(아래 목록). `
-          + "같은 글자가 칸마다 다르게 보여 이 모양을 믿기 어렵습니다. 그 칸의 답을 확인하고, 더 많은 칸에 적어 다시 만들어 보세요");
-      }
-      box.append(h("div", { class: "notice warn" }, h("p", null, h("strong", { text: "저장하지 않았습니다. " }), line),
-        h("ul", null, why.map((w) => h("li", { text: w })))));
-    }
-    const wrong = n.cells.filter((x) => x.result !== "same")
-      .concat(out.crossed ? out.crossed.cells.map((x) => ({ ...x, crossed: true })) : []);
-    if (wrong.length) {
-      box.append(h("h4", { text: "다시 읽어 답과 같지 않은 칸" }),
-        h("ul", { class: "glyph-list small" }, wrong.map((x) => h("li", null,
-          linkTo(h, cards, x, `캡처 #${x.capture_id} ${x.row + 1}행 ${x.col + 1}열`),
-          ` · ${x.line === "count" ? "개수" : "등급"} 답 ${x.answer}, 읽음 ${x.read === null ? "모름" : x.read}${x.crossed ? "(절반으로 만든 모양)" : ""}`))));
-    }
-    if (out.unusable.length) {
-      box.append(h("details", null, h("summary", { text: `쓰지 못한 칸 ${out.unusable.length}개(글자를 가르지 못함)` }),
-        h("ul", { class: "glyph-list small" }, out.unusable.map((x) => h("li", null,
-          linkTo(h, cards, x, `캡처 #${x.capture_id} ${x.row + 1}행 ${x.col + 1}열`), ` · ${x.why}`)))));
-    }
-    const samples = Object.entries(out.samples.count || {}).map(([k, v]) => `${k}:${v}`).join(" ");
-    const marks = Object.entries(out.samples.mark || {}).map(([k, v]) => `${k}:${v}`).join(" ");
-    box.append(h("details", null, h("summary", { text: "만든 글자 모양 보기" }),
-      h("p", { class: "muted small", text: `글자별 견본 수 — 숫자 ${samples || "-"} · 등급 ${marks || "-"}. '#' 흰 획, '·' 검은 테두리, 빈 칸은 보지 않는 자리.` }),
-      h("div", { class: "glyph-shapes" }, ["count", "mark"].flatMap((lineName) => Object.entries(out.glyphs[lineName] || {}).map(([ch, rows]) =>
-        h("figure", { class: "glyph-shape" }, h("figcaption", { text: ch }), h("pre", { text: rows.map((r) => r.replace(/\./g, "·")).join("\n") })))))));
-    if (out.others) {
-      const o = out.others;
-      box.append(h("h4", { text: "답하지 않은 칸을 새 모양으로 읽은 것" }),
-        h("p", { class: "small muted", text: `개수 자리에 글자가 있어 보이는 칸 ${ctx.fmt.int(o.read + o.unknown)}개 중 ${ctx.fmt.int(o.read)}개를 읽었고 ${ctx.fmt.int(o.unknown)}개는 모름입니다. `
-          + (o.doubtful ? `${o.doubtful}개는 읽은 것보다 글자가 더 있어 보입니다(⚠). 그런 칸에 답을 적고 다시 만들면 나아질 수 있습니다. ` : "")
-          + "그림과 읽은 값이 다르면 그 칸에 답을 적고 다시 만드세요." }));
-      const grid = h("ul", { class: "glyph-others" });
-      for (const x of o.cells) {
-        const cap = res.captures[String(x.capture_id)];
-        grid.append(h("li", { class: x.doubtful ? "is-doubtful" : null },
-          crop(h, cap, x, res.areas.count, 2, res.cell, `캡처 #${x.capture_id} ${x.row + 1}행 ${x.col + 1}열의 개수 자리`),
-          h("span", { class: "small", text: x.count === null ? "모름" : `${x.count}${x.doubtful ? " ⚠" : ""}` })));
-      }
-      box.append(grid);
-    }
-    return box;
-  }
-
-  function linkTo(h, cards, x, text) {
-    const li = cards.get(key(x));
-    if (!li) return h("span", { text });
-    return h("button", { type: "button", class: "link-btn", text, onclick: () => {
-      li.scrollIntoView({ block: "center" });
-      const input = li.querySelector("input");
-      if (input) input.focus();
-    } });
   }
 
   window.TrackerViews = window.TrackerViews || {};
-  window.TrackerViews.glyphs = { label: "글자 모양", menu: "todo", render, global: true };
+  window.TrackerViews.glyphs = { label: TITLE, menu: "todo", render, global: true };
 })();

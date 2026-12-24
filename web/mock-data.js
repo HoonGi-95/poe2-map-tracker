@@ -151,7 +151,7 @@
 
     for (const p of PLAN) {
       batches.push({
-        id: p.id, league: "Standard", started_at: p.start, closed_at: null,
+        id: p.id, name: p.id === 2 ? "모의 이름 가" : null, league: "Standard", started_at: p.start, closed_at: null,
         tablets: p.tablets ? PLACEHOLDER_TABLETS : null,
       });
       const masters = (p.masters || []).flatMap(([id, n]) => Array(n).fill(id));

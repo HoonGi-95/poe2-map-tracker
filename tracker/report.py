@@ -46,6 +46,7 @@ class RunRow:
     analyzed: bool          # 캡처를 모두 분석했는지
     unknown: int = 0
     excluded: dict = field(default_factory=dict)    # 보상에서 뺀 것 {종류: 개수}(store.excluded_kinds)
+    known: int = 0          # 아이템과 개수를 아는 칸(시세가 없는 것도)
     unpriced: int = 0
     divine: float = None
     chaos: float = None
@@ -63,6 +64,7 @@ class BatchRow:
     skipped: int            # 캡처가 없어 뺀 판
     priced: bool            # 이 리그의 시세가 있는지
     tablets: list = field(default_factory=list)     # 서판 해석 결과
+    name: str = None        # 사용자가 붙인 이름
 
     @property
     def counted(self):
@@ -108,12 +110,12 @@ class BatchRow:
         return value / (self.seconds / 3600) if value is not None and self.seconds else None
 
 
-def collect(db, basis=None, min_unit_divine=0.0):
-    """{리그: [BatchRow]}. 리그 안에서는 묶음 순서대로. basis: 지금 시세(없으면 가치 없이)."""
+def collect(db, basis=None, min_unit_divine=0.0, batch=None):
+    """{리그: [BatchRow]}. 리그 안에서는 묶음 순서대로. basis: 지금 시세(없으면 가치 없이). batch: 그 묶음만."""
     basis = basis or PriceBasis()
     out = {}
-    for bid, league, started, closed in db.execute(
-            "SELECT id, league, started_at, closed_at FROM batches ORDER BY id"):
+    for bid, league, started, closed, name in db.execute(
+            "SELECT id, league, started_at, closed_at, name FROM batches WHERE ? IS NULL OR id=? ORDER BY id", (batch, batch)):
         priced = basis.has(league)
         runs = []
         for run_id, area, seconds, captures, analyzed, unknown, taken, waystone, excluded in db.execute(
@@ -127,13 +129,14 @@ def collect(db, basis=None, min_unit_divine=0.0):
                          waystone=json.loads(waystone) if waystone else None)
             if priced:
                 row.divine = row.chaos = 0.0
-            for name, count, category, item_id in db.execute(
+            for item, count, category, item_id in db.execute(
                     "SELECT w.name, w.count, w.category, w.item_id FROM rewards w"
                     " JOIN captures c ON c.id = w.capture_id WHERE c.run_id=? ORDER BY c.id, w.row, w.col",
                     (run_id,)):
                 if item_id is None or count is None:
                     continue
-                row.items[name] = row.items.get(name, 0) + count
+                row.known += 1
+                row.items[item] = row.items.get(item, 0) + count
                 if not priced:
                     continue
                 unit = basis.prices.get((league, category, item_id))
@@ -148,7 +151,7 @@ def collect(db, basis=None, min_unit_divine=0.0):
         tablets = [json.loads(info) for (info,) in db.execute(
             "SELECT info FROM tablets WHERE batch_id=? ORDER BY id", (bid,))]
         out.setdefault(league or "(리그 기록 없음)", []).append(
-            BatchRow(bid, league, started, closed, runs, skipped, priced, tablets))
+            BatchRow(bid, league, started, closed, runs, skipped, priced, tablets, name))
     return out
 
 
@@ -255,6 +258,8 @@ def text(leagues, basis=None):
                 f"{fmt_value(b.divine):>10}  {fmt_value(b.chaos, 0):>10}  "
                 f"{fmt_value(b.per_hour(b.divine)):>9}  {fmt_value(b.per_hour(b.chaos), 0):>9}  "
                 f"{b.unknown:>6}  {b.skipped:>4}")
+            if b.name:
+                lines.append(f"      이름: {b.name}")
             if b.unanalyzed:
                 lines.append(f"      분석 전 판 {b.unanalyzed}개 제외(시간·가치에 넣지 않음. 분석되면 들어감)")
             if b.excluded:

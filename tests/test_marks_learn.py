@@ -1,4 +1,4 @@
-"""이 PC의 캡처로 글자 기준 모양 만들기(tracker/marks_learn.py, marks_files.py)와 [글자 모양] 화면의 서버 쪽.
+"""이 PC의 캡처로 글자 기준 모양 만들기(tracker/marks_learn.py, marks_files.py)와 [숫자 알려 주기] 화면의 서버 쪽.
 
 가짜 캡처는 시험용으로 그린 글자 모양(made_glyphs.MADE)으로 찍는다(시험의 Canvas와 같은 방식). 사용자의 캡처·스크린샷은 쓰지
 않는다. 게임 화면에서 뽑은 기준 모양 파일이 있는 PC에서는 만들기 시험을 그 모양으로도 돈다(이름이 GameGlyphs로 끝나는 시험).
@@ -98,8 +98,7 @@ def paint(cells, cols=5):
 
 
 def answers_for(cid, cells, cols=5):
-    return [{"capture_id": cid, "row": i // cols, "col": i % cols, "count": c or None, "mark": m or None}
-            for i, (c, m) in enumerate(cells)]
+    return [{"capture_id": cid, "row": i // cols, "col": i % cols, "count": c} for i, (c, _) in enumerate(cells)]
 
 
 class GameGlyphs:
@@ -218,22 +217,47 @@ class IncompleteProfiles(unittest.TestCase):
             del p["mark"]["glyphs"][ch]
         return p
 
-    def test_missing_digit_makes_counts_unknown(self):
-        reader = MarkReader(self.profile_without("0", ""), CELL)
-        pic = Picture(2, 1).item(0, 0, "7").item(1, 0, "")
+    def test_missing_digits_are_never_misread(self):
+        """핵심 안전 조건: 익히지 않은 숫자가 하나라도 든 칸은 반드시 모름. 아는 숫자만 든 칸은 맞거나 모름."""
+        texts = [str(n) for n in range(1, 40)] + ["58", "83", "80", "69", "96", "77", "103", "380", "1000", "8888"]
+        pic = Picture(8, (len(texts) + 8) // 8)
+        for i, text in enumerate(texts):
+            pic.item(i % 8, i // 8, text)
+        pic.item(len(texts) % 8, len(texts) // 8, "")       # 숫자 없는 칸
         rows = pic.rows_rgba()
-        self.assertIsNone(reader.count(rows, *pic.origin(0, 0)))
-        self.assertIsNone(reader.count(rows, *pic.origin(1, 0)))     # 숫자 없는 칸도 1개라고 하지 않는다
+        for missing in ("0", "1", "3", "7", "8", "38", "69", "0789", "02468", "123456789"):
+            reader = MarkReader(self.profile_without(missing, ""), CELL)
+            right = 0
+            for i, text in enumerate(texts):
+                got = reader.count(rows, *pic.origin(i % 8, i // 8))
+                with self.subTest(missing=missing, text=text):
+                    self.assertIn(got, (None,) if set(text) & set(missing) else (None, int(text)))
+                right += got is not None
+            if len(missing) == 1:
+                self.assertGreater(right, 15, missing)      # 다 모름으로 두는 것은 아니다
+            self.assertIn(reader.count(rows, *pic.origin(len(texts) % 8, len(texts) // 8)), (None, 1))
 
-    def test_no_roman_letters_makes_marks_unknown_not_empty(self):
+    def test_no_digit_at_all_reads_nothing(self):
+        reader = MarkReader(self.profile_without("0123456789", ""), CELL)
+        pic = Picture(2, 1).item(0, 0, "7").item(1, 0, "")
+        self.assertEqual([reader.count(pic.rows_rgba(), *pic.origin(c, 0)) for c in (0, 1)], [None, None])
+
+    def test_grades_are_read_by_rule_without_learning(self):
         reader = MarkReader(self.profile_without("", "IVX"), CELL)
-        pic = Picture(1, 1).item(0, 0, "3", "II")
-        got = reader.read(pic.rows_rgba(), *pic.origin(0, 0))
-        self.assertEqual((got.count, got.mark), (3, None))
+        marks = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XIV", "XV", "XVI", "XVIII", "XIX", "XX"]
+        pic = Picture(6, 3)
+        for i, mark in enumerate(marks):
+            pic.item(i % 6, i // 6, "3", mark)
+        rows = pic.rows_rgba()
+        got = [reader.mark(rows, *pic.origin(i % 6, i // 6)) for i in range(len(marks))]
+        self.assertEqual([(g, m) for g, m in zip(got, marks) if g not in (m, None)], [])        # 틀림 0
+        self.assertGreaterEqual(sum(g is not None for g in got), 15)
+        self.assertEqual(got[2:4], ["II", "III"])
 
     def test_original_profile_is_complete(self):
         reader = MarkReader(LETTERS.profile, CELL)
-        self.assertTrue(reader.counts_complete and reader.marks_usable)
+        self.assertTrue(reader.counts_complete)
+        self.assertFalse(reader.careful or reader.by_rule)
 
 
 @unittest.skipUnless(REAL, NO_REAL)
@@ -276,17 +300,17 @@ class Files(TempData):
             with self.assertRaises(inventory.NotReady) as ctx:
                 inventory.load_recognizer(dict(CFG, match={}), ROOT, mock.Mock(cell=71))
         self.assertIn("71px", str(ctx.exception))
-        self.assertIn("[글자 모양]", str(ctx.exception))
+        self.assertIn("[숫자 알려 주기]", str(ctx.exception))
 
     def test_setup_window_status_text(self):
         from tracker import __main__ as m
         cfg = dict(CFG, marks_path="assets/none.json")
-        self.assertIn("아직 없습니다", m.glyph_status_text(cfg))           # 기록도 없음(DB를 만들지 않는다)
+        self.assertIn("아직 보상 개수를 읽지 못합니다", m.glyph_status_text(cfg))           # 기록도 없음(DB를 만들지 않는다)
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "runs.sqlite")))
         self.assertIn("프로그램에 든 것", m.glyph_status_text(self.cfg))
-        self.assertIn("모양 없이 분석", m.glyph_status_text(dict(cfg, analyze_without_marks=[53])))
+        self.assertIn("숫자를 읽지 않고 분석", m.glyph_status_text(dict(cfg, analyze_without_marks=[53])))
         ml.save({"cell": 53}, marks_files.data_file(53))
-        self.assertIn("이 PC에서 만든 것", m.glyph_status_text(cfg))
+        self.assertIn("숫자를 익혔습니다", m.glyph_status_text(cfg))
 
     def test_stats_defers_only_cells_without_glyphs(self):
         from tracker import __main__ as m
@@ -374,19 +398,20 @@ class DeskFlow(TempData):
         self.assertEqual(cells["scanned"], 2)
         found = {(c["capture_id"], c["row"], c["col"]) for c in cells["cells"]}
         self.assertEqual(len(found), len(FIRST) + len(SECOND))      # 글자가 있는 칸만, 빈 칸은 없다
-        with_marks = sum(1 for c in cells["cells"] if c["mark"])
-        self.assertEqual(with_marks, sum(1 for _, m in FIRST + SECOND if m))
+        self.assertNotIn("mark", cells["cells"][0])                 # 등급은 묻지 않는다
+        for c in cells["cells"]:                                    # 테두리는 개수 자리에
+            x0, y0, x1, y1 = c["box"]
+            self.assertTrue(0 <= x0 < 8 and 0 <= y0 < 8 and x0 < x1 < 53 and y0 < y1 < 20, c)
         self.assertEqual(set(cells["captures"]), {"1", "2"})
         # 첫 캡처의 칸에 답한다(캡처 id는 최근 것이 먼저라 1이 FIRST)
         out = self.desk.make(53, answers_for(1, FIRST))
-        self.assertTrue(out["ok"], out.get("problems"))
+        self.assertTrue(out["ok"], out)
         self.assertTrue(out["saved"])
         self.assertEqual(out["answered"]["wrong"], 0)
-        self.assertEqual(out["answered"]["same"], sum(1 for c, m in FIRST for t in (c, m) if t))
-        self.assertEqual(out["waiting"], 2)
+        self.assertEqual(out["answered"]["same"], len(FIRST))
+        self.assertEqual((out["missing"], out["doubts"], out["dropped"], out["careful"]), ([], [], [], False))
         reads = {(c["row"], c["col"]): c["count"] for c in out["others"]["cells"] if c["capture_id"] == 2}
         self.assertEqual(reads, {(i // 5, i % 5): int(c) for i, (c, _) in enumerate(SECOND)})
-        self.assertEqual(out["others"]["doubtful"], 0)
         self.assertNotIn("profile", out)
         path = marks_files.data_file(53)
         self.assertTrue(os.path.isfile(path))
@@ -394,7 +419,8 @@ class DeskFlow(TempData):
             saved = json.load(f)
         self.assertEqual(saved["made"]["answers"][0]["count"], "1")
         self.assertEqual(self.desk.status()["missing"], [])
-        self.assertEqual(self.desk.cells()["answers"][1]["count"], "20")     # 다시 만들 때 채워 둘 답
+        again = self.desk.cells()
+        self.assertEqual((again["answers"][1]["count"], again["learned"]), ("20", list("0123456789")))
         self.assertTrue(self.desk.delete(53))
         self.assertFalse(os.path.exists(path))
         self.assertFalse(self.desk.delete(53))
@@ -422,44 +448,86 @@ class DeskFlow(TempData):
         with self.assertRaises(ValueError):          # 기준 모양이 있는 크기는 고를 수 없다
             self.desk.set_without(53, True)
 
-    def test_unmeasured_cell_size_needs_digits_in_both_halves(self):
-        # 글자 배치를 잰 크기가 53이 아니라고 치면(예: 1440p 칸에서 만들 때) 답한 칸의 두 절반 모두 0~9가 있어야 한다
+    def test_unmeasured_cell_size_is_saved_but_read_carefully(self):
+        # 글자 배치를 잰 크기가 53이 아니라고 치면(예: 1440p 칸) 확인이 덜 된 것을 사용자에게 떠넘기지 않고, 저장하되 더 의심하며 읽는다
         cfg = dict(self.cfg, marks_learn=dict(self.cfg["marks_learn"], checked_cells=[71]))
         desk = ml.Desk(self.store.db, cfg, ROOT, self.images, lambda: "2026-12-11 11:00:00")
-        self.assertTrue(desk.cells(53)["strict"])
-        self.assertFalse(self.desk.cells(53)["strict"])
         out = desk.make(53, answers_for(1, FIRST))      # 0~9가 한 번씩만 든 칸들: 절반에는 빠진 숫자가 있다
-        self.assertTrue(out["crossed"]["strict"] and out["crossed"]["short"])
-        self.assertFalse(out["ok"] or out["saved"])
-        self.assertFalse(os.path.exists(marks_files.data_file(53)))
-        out = self.desk.make(53, answers_for(1, FIRST))     # 잰 크기에서는 엄하게 보지 않는다
-        self.assertEqual((out["crossed"]["strict"], out["crossed"]["wrong"], out["saved"]), (False, 0, True))
+        self.assertEqual((out["saved"], out["careful"], out["missing"]), (True, True, []))
+        with open(marks_files.data_file(53), encoding="utf-8") as f:
+            self.assertTrue(MarkReader(json.load(f), 53).careful)
+        for c in out["others"]["cells"]:
+            self.assertIn(c["count"], (None, int(SECOND[c["row"] * 5 + c["col"]][0])))
+        self.assertFalse(self.desk.make(53, answers_for(1, FIRST))["careful"])
 
-    def test_missing_digit_is_not_saved(self):
-        partial = [a for a in answers_for(1, FIRST) if "0" not in (a["count"] or "")]
-        out = self.desk.make(53, partial)
-        self.assertFalse(out["ok"] or out["saved"])
-        self.assertEqual(out["missing"]["count"], ["0"])
-        self.assertFalse(os.path.exists(marks_files.data_file(53)))
+    def test_missing_digits_are_saved_and_the_rest_learned_later(self):
+        some = [a for a in answers_for(1, FIRST) if not set(a["count"]) & set("089")]
+        out = self.desk.make(53, some)
+        self.assertEqual((out["saved"], out["missing"], out["careful"]), (True, ["0", "8", "9"], True))
+        reads = {(c["capture_id"], c["row"], c["col"]): c["count"] for c in out["others"]["cells"]}
+        for cid, cells in ((1, FIRST), (2, SECOND)):
+            for i, (text, _) in enumerate(cells):
+                if (cid, i // 5, i % 5) in reads:
+                    want = (None,) if set(text) & set("089") else (None, int(text))
+                    self.assertIn(reads[cid, i // 5, i % 5], want, text)
+        self.assertEqual(self.desk.cells()["learned"], list("1234567"))
+        # 나중에 그 숫자가 든 칸만 와도 전에 익힌 숫자는 이어받는다. 화면은 전에 알려 준 칸도 함께 보낸다
+        out = self.desk.make(53, [a for a in answers_for(1, FIRST) if set(a["count"]) & set("089")])
+        self.assertTrue(out["saved"] and set("1234567") <= set(out["glyphs"]), out["missing"])
+        out = self.desk.make(53, answers_for(1, FIRST))
+        self.assertEqual((out["saved"], out["missing"]), (True, []))
+        self.assertEqual(sorted(out["glyphs"]), list("0123456789"))
+        out = self.desk.make(53, some, fresh=True)          # 처음부터 다시면 이어받지 않는다
+        self.assertEqual(out["missing"], ["0", "8", "9"])
 
-    def test_wrong_answer_is_not_saved(self):
-        answers = answers_for(1, FIRST)
-        answers[2]["count"] = "43"      # 34인 칸에 43이라고 적었다
+    def test_notice_when_unlearned_digits_show_up(self):
+        self.desk.make(53, [a for a in answers_for(1, FIRST) if not set(a["count"]) & set("89")])
+        self.assertIsNone(self.desk.status()["more"])           # 아직 캡처에서 보지 못했다
+        with open(marks_files.data_file(53), encoding="utf-8") as f:
+            reader = MarkReader(json.load(f), 53)
+        pic, lay = paint(FIRST), ml.layouts(self.cfg, 53)["count"]
+        rows = pic.rows_rgba()
+        seen = [text for i, (text, _) in enumerate(FIRST) if ml.unlearned(rows, *pic.origin(i % 5, i // 5), lay, reader)]
+        self.assertTrue(set(seen) <= {"89"}, seen)              # 아는 숫자만 든 칸은 부르지 않는다
+        marks_files.note_more(53, [(2, 0, 1)])
+        marks_files.note_more(53, [(2, 0, 1), (3, 1, 1)])
+        self.assertEqual(marks_files.more_cells(53), [(2, 0, 1), (3, 1, 1)])
+        self.assertEqual(self.desk.status()["more"], {"cell": 53, "digits": ["8", "9"]})
+        self.desk.make(53, answers_for(1, FIRST))
+        self.assertIsNone(self.desk.status()["more"])
+
+    def test_a_typo_is_asked_once_and_never_learned(self):
+        """잘못 친 칸만 되묻는다. 맞다고 우기면 그 숫자들은 익히지 않고(모름) 나머지로 저장한다: 막다른 길도 오독도 없다."""
+        good = answers_for(1, FIRST) + answers_for(2, SECOND)
+        answers = [dict(a) for a in good]
+        answers[2]["count"] = "43"      # 34인 칸
         out = self.desk.make(53, answers)
         self.assertFalse(out["saved"])
-        self.assertTrue(out["problems"] or out["answered"]["wrong"])
+        self.assertIn((0, 2, "43"), [(d["row"], d["col"], d["answer"]) for d in out["doubts"]])
+        self.assertLessEqual(len(out["doubts"]), 3)
         self.assertFalse(os.path.exists(marks_files.data_file(53)))
+        fixed = [dict(a, sure=True) if a["capture_id"] == 1 and (a["row"], a["col"]) == (0, 2) else a for a in good]
+        self.assertEqual(self.desk.make(53, fixed)["dropped"], [])      # 고치면 다 익힌다
+        out = self.desk.make(53, [dict(a, sure=True) for a in answers], fresh=True)
+        self.assertEqual(out["doubts"], [])
+        self.assertTrue(set("34") & set(out["dropped"]) or set("34") & set(out["missing"]) or out["answered"]["wrong"] == 0)
+        if out["saved"]:
+            with open(marks_files.data_file(53), encoding="utf-8") as f:
+                reader = MarkReader(json.load(f), 53)
+            for cells in (FIRST, SECOND):
+                pic = paint(cells)
+                for i, (text, _) in enumerate(cells):
+                    self.assertIn(reader.count(pic.rows_rgba(), *pic.origin(i % 5, i // 5)), (None, int(text)))
 
     def test_bad_answers_are_refused(self):
         for bad in ([{"capture_id": 1, "row": 0, "col": 0, "count": "1a"}],
                     [{"capture_id": 1, "row": 0, "col": 0, "count": "0"}],
-                    [{"capture_id": 1, "row": 0, "col": 0, "mark": "IIZ"}],
                     [{"capture_id": "x", "row": 0, "col": 0, "count": "1"}],
                     "not a list"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.desk.make(53, bad)
         with self.assertRaises(ValueError):
-            self.desk.make(53, [{"capture_id": 1, "row": 0, "col": 1, "mark": "II"}])   # 개수 답이 하나도 없다
+            self.desk.make(53, [{"capture_id": 1, "row": 0, "col": 1, "count": ""}])   # 개수 답이 하나도 없다
         with self.assertRaises(ValueError):
             self.desk.make("53;", answers_for(1, FIRST))
 
@@ -503,8 +571,8 @@ class WithoutWarnings(unittest.TestCase):
         view = self.read("glyphs-view.js")
         self.assertIn("맵 시간만 들어가고 가치는 0으로 계산되어, 묶음의 시간당 가치와 옵션 비교가 실제보다 낮게 나옵니다", view)
         self.assertRegex(view, r"window\.confirm\([^;]*\$\{WITHOUT_VALUE\}")      # 확인 창에 든다
-        self.assertIn("text: WITHOUT_VALUE_SHORT", view)                             # 켜진 상자
-        self.assertIn("text: WITHOUT_VALUE }", view)                                 # 켜기 전 상자
+        self.assertIn("text: WITHOUT_VALUE }", view)                                 # 상자
+        self.assertIn('WITHOUT_VALUE = "값이 0으로 나옵니다.', view)                  # 그것부터 말한다
         self.assertIn("시간당 가치가 낮게 나옵니다", self.read("app.js"))               # 머리 안내 줄
 
 
@@ -544,6 +612,15 @@ class Endpoints(ServerBase):
         status, leagues = self.base.get("/api/leagues")
         self.assertEqual((status, leagues["marks"]["setting_cell"]), (200, 53))
         self.assertEqual(self.base.get("/api/marks")[0], 200)
+        self.desk.work.view.return_value = {"state": "running", "done": 1, "total": 3}
+        self.desk.work.fresh = True
+        self.assertEqual(self.base.get("/api/marks/work"), (200, {"state": "running", "done": 1, "total": 3}))
+        self.desk.cached_basis.assert_not_called()
+        self.desk.work.view.return_value = {"state": "done", "captures": 3}
+        self.desk.cached_basis.return_value = self.server.site.builder.basis
+        for _ in range(2):          # 끝난 뒤 한 번만 새로 읽는다
+            self.assertEqual(self.base.get("/api/marks/work")[1]["state"], "done")
+        self.desk.cached_basis.assert_called_once_with()
         self.assertEqual(self.base.get("/api/marks/cells?cell=71")[0], 200)
         self.desk.cells.assert_called_with(71)
         self.assertEqual(self.base.get("/api/marks/cells")[0], 200)
@@ -556,7 +633,7 @@ class Endpoints(ServerBase):
         self.assertEqual(self.post("/api/marks/make", body, token=False)[0], 403)
         self.desk.make.assert_not_called()
         self.assertEqual(self.post("/api/marks/make", body), (200, {"ok": True, "saved": True}))
-        self.desk.make.assert_called_with(53, body["answers"])
+        self.desk.make.assert_called_with(53, body["answers"], None)
         status, out = self.post("/api/marks/delete", {"cell": 53})
         self.assertEqual((status, out["deleted"]), (200, True))
         self.assertEqual(self.post("/api/marks/delete", {"cell": 53}, token=False)[0], 403)

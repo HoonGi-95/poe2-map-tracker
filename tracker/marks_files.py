@@ -5,7 +5,7 @@
    1픽셀 차이까지(marks.CELL_TOLERANCE).
 2. 프로그램 폴더의 marks_path(config.json, 기본 assets/marks-53px.json): 소스로 실행하는 개발 PC에만 있다. 실행
    파일에는 넣지 않는다(docs/decisions.md 2026-12-09). 그 파일의 칸 크기와 1픽셀 차이까지만 쓴다.
-3. 둘 다 없으면 None: 그 칸 크기의 캡처는 분석을 미룬다(캡처는 그대로 남는다). 다만 사용자가 [글자 모양]에서
+3. 둘 다 없으면 None: 그 칸 크기의 캡처는 분석을 미룬다(캡처는 그대로 남는다). 다만 사용자가 [숫자 알려 주기]의 [자세히]에서
    그 칸 크기를 '모양 없이 분석'으로 고르면(이 PC의 설정 analyze_without_marks, 사용자 결정 2026-12-11) 미루지 않고
    아이콘만 알아보고 개수·등급은 모름으로 분석한다(marks.NoGlyphs). 그 칸 크기의 기준 모양을 만들면 꺼진다.
 
@@ -59,6 +59,35 @@ def made_cells():
             except ValueError:
                 pass
     return sorted(out)
+
+
+def _more_file(cell):
+    return os.path.join(data_dir(), f"more-{int(cell)}px.json")
+
+
+def more_cells(cell):
+    """아직 익히지 않은 숫자가 있어 보인 칸들 [[캡처 id, 행, 열]](분석이 남긴 것). 없으면 빈 목록."""
+    try:
+        with open(_more_file(cell), encoding="utf-8") as f:
+            return [tuple(c) for c in json.load(f) if len(c) == 3]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def note_more(cell, cells):
+    """익히지 않은 숫자가 있어 보인 칸들을 더해 적는다(통계 위쪽 안내가 "숫자 N개만 더 알려 주세요"로 쓴다). None이면 지운다."""
+    if cells is None:
+        try:
+            os.remove(_more_file(cell))
+        except OSError:
+            pass
+        return
+    cells = sorted(set(map(tuple, cells)) | set(more_cells(cell)))[-200:]
+    os.makedirs(data_dir(), exist_ok=True)
+    tmp = _more_file(cell) + ".part"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cells, f)
+    os.replace(tmp, _more_file(cell))
 
 
 def for_cell(cfg, root, cell):
@@ -116,14 +145,15 @@ def capture_cells(db):
 def status(db, cfg, root):
     """화면(통계, 설정 창)에 보일 상태. db는 None일 수 있다(기록이 아직 없음).
     {"setting_cell", "cells": [{cell, captures, waiting, source, made_at, setting, without}], "missing": [칸 크기],
-     "waiting": 미뤄진 캡처 수, "without": [칸 크기], "pending": 모양 없이 분석할 차례인 캡처 수}
+     "waiting": 미뤄진 캡처 수, "without": [칸 크기], "pending": 모양 없이 분석할 차례인 캡처 수, "more": None 또는 {"cell", "digits"}}
+    more: 만든 기준 모양에 아직 없는 숫자들(digits)이 있고, 그런 숫자가 든 것 같은 칸이 캡처에 나왔다.
     missing: 캡처가 있거나 지금 설정한 칸 크기인데 기준 모양이 없고 '모양 없이 분석'도 고르지 않은 칸 크기.
     without: 기준 모양이 없어 '모양 없이 분석'하는 칸 크기(그 캡처는 다음 stats에서 개수·등급 모름으로 분석된다)."""
     setting = setting_cell(cfg)
     caps = capture_cells(db) if db is not None else {}
     chosen = without_cells(cfg)
     cells = sorted(set(caps) | {setting} | set(made_cells()))
-    out, missing, waiting, without, pending = [], [], 0, [], 0
+    out, missing, waiting, without, pending, more = [], [], 0, [], 0, None
     for cell in cells:
         path, source = for_cell(cfg, root, cell)
         n, w = caps.get(cell, (0, 0))
@@ -131,8 +161,12 @@ def status(db, cfg, root):
         if source == "data":
             try:
                 with open(path, encoding="utf-8") as f:
-                    made_at = (json.load(f).get("made") or {}).get("at")
-            except (OSError, ValueError, AttributeError):
+                    made = json.load(f)
+                made_at = (made.get("made") or {}).get("at")
+                digits = [d for d in "0123456789" if d not in made["count"]["glyphs"]]
+                if digits and more is None and more_cells(made["cell"]):
+                    more = {"cell": cell, "digits": digits}
+            except (OSError, ValueError, AttributeError, KeyError, TypeError):
                 pass
         off = source is None and cell in chosen
         out.append({"cell": cell, "captures": n, "waiting": w, "source": source, "made_at": made_at,
@@ -144,4 +178,4 @@ def status(db, cfg, root):
             missing.append(cell)
             waiting += w
     return {"setting_cell": setting, "cells": out, "missing": missing, "waiting": waiting,
-            "without": without, "pending": pending}
+            "without": without, "pending": pending, "more": more}

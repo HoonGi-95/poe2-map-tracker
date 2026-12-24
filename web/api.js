@@ -124,9 +124,10 @@
       }).catch(() => {});
     },
     shutdown: () => post("/api/shutdown", {}),
-    /** 글자 모양: 답할 칸(캡처를 읽어 찾는다, 처음 몇 초), 만들기(문제가 없으면 이 PC에 저장), 지우기 */
+    /** 숫자 알려 주기: 물어볼 칸(캡처를 읽어 찾는다, 처음 몇 초), 익히기(되물을 칸이 없으면 저장하고 계산을 띄운다), 계산 진행, 지우기 */
     marksCells: (cell) => get("/api/marks/cells", { cell }),
-    marksMake: (cell, answers) => post("/api/marks/make", { cell, answers }),
+    marksMake: (cell, answers, fresh) => post("/api/marks/make", { cell, answers, fresh }),
+    marksWork: () => get("/api/marks/work"),
     marksDelete: (cell) => post("/api/marks/delete", { cell }),
     marksWithout: (cell, on) => post("/api/marks/without", { cell, on }),   // '모양 없이 분석' 켜고 끄기
   });
@@ -167,7 +168,7 @@
 
   // 모름 칸 몰아 보기 응답(docs/web-api.md "모름 칸 몰아 보기"). 그 리그의 기록이 없으면 빈 응답
   function emptyUnknown(league) {
-    return { league, cells: 0, groups: [], locked: 0, locked_batches: [], no_image: 0, captures: {}, settings: {} };
+    return { league, cells: 0, groups: [], locked: 0, locked_batches: [], batch_names: {}, no_image: 0, captures: {}, settings: {} };
   }
 
   function unknownResponse(file, league) {
@@ -416,7 +417,7 @@
       const chaos = isPriced ? counted.reduce((a, r) => a + (r.chaos || 0), 0) : null;
       const unanalyzed = runs.filter((r) => r.status === "completed" && !r.analyzed).length;
       return {
-        id: batch.id, league: batch.league, started_at: batch.started_at, closed_at: batch.closed_at,
+        id: batch.id, name: batch.name || null, league: batch.league, started_at: batch.started_at, closed_at: batch.closed_at,
         status: batch.closed_at === null ? "open" : unanalyzed ? "unanalyzed" : "done",
         run_count: counted.length,
         skipped_count: runs.filter((r) => r.status === "skipped").length,
@@ -621,6 +622,8 @@
   window.TrackerAPI = Object.freeze({
     /** 창 제목: "글 · poe2-tracker 통계". 프로그램이 떠 있는 통계 창을 이 끝으로 찾는다(tracker/statswindow.py) */
     title: (text) => { document.title = `${text} · ${BASE_TITLE}`; },
+    /** 묶음을 가리키는 글: 이름이 있으면 "이름 · 묶음 3", 없으면 "묶음 3". 화면에는 글자로만 넣는다 */
+    batchLabel: (id, name) => (name ? `${name} · 묶음 ${id}` : `묶음 ${id}`),
     mode: API_MODE,
     /** static 구현: stats가 이 화면을 만든 시각. 그 밖은 null */
     generatedAt: API_MODE === "static" ? window.TRACKER_DATA.generated_at : null,

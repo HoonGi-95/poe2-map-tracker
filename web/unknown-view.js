@@ -51,7 +51,7 @@
         : "이 화면은 보기만 합니다. 고치려면 오버레이의 [통계]로 연 편집 화면(이 PC 안의 편집 서버)에서 하세요." }));
     }
     if (res.locked) {
-      parts.push(h("p", { class: "notice", text: `기록 중인 묶음(${res.locked_batches.map((b) => `묶음 ${b}`).join(", ")})의 알아보지 못한 칸 ${ctx.fmt.int(res.locked)}개는 여기에 넣지 않았습니다. 게임에서 기록을 끈(Ctrl+F3) 뒤 통계를 다시 열면 보입니다.` }));
+      parts.push(h("p", { class: "notice", text: `기록 중인 묶음(${res.locked_batches.map((b) => batchLabel(res, b)).join(", ")})의 알아보지 못한 칸 ${ctx.fmt.int(res.locked)}개는 여기에 넣지 않았습니다. 게임에서 기록을 끈(Ctrl+F3) 뒤 통계를 다시 열면 보입니다.` }));
     }
 
     const groups = res.groups.map((g) => Object.assign({}, g, { cells: g.cells.filter((c) => !state.skipped.has(c.id)) }))
@@ -84,6 +84,8 @@
 
   // ---- 묶음 하나
 
+  const batchLabel = (res, id) => window.TrackerAPI.batchLabel(id, (res.batch_names || {})[id]);
+
   function title(g) {
     if (g.kind === "count") return `개수를 모르는 칸 ${g.cells.length}개 · ${g.name}`;
     if (!g.image) return "그림을 읽지 못한 칸";
@@ -114,9 +116,9 @@
     const cells = h("ul", { class: "uk-cells" });
     for (const c of shown) {
       const cap = res.captures[String(c.capture_id)];
-      const where = h("a", { class: "link small", href: `#/run/${c.run_id}`, title: "그 판의 화면으로", text: `묶음 ${c.batch_id} · 판 ${c.run || "?"}` });
+      const where = h("a", { class: "link small", href: `#/run/${c.run_id}`, title: "그 판의 화면으로", text: `${batchLabel(res, c.batch_id)} · 판 ${c.run || "?"}` });
       const info = c.count === null ? "개수 모름" : `${ctx.fmt.int(c.count)}개`;
-      const box = editing ? h("input", { type: "checkbox", class: "uk-check", "aria-label": `묶음 ${c.batch_id} 판 ${c.run || "?"}의 ${c.row + 1}행 ${c.col + 1}열 칸을 정리에 넣기` }) : null;
+      const box = editing ? h("input", { type: "checkbox", class: "uk-check", "aria-label": `${batchLabel(res, c.batch_id)} 판 ${c.run || "?"}의 ${c.row + 1}행 ${c.col + 1}열 칸을 정리에 넣기` }) : null;
       if (box) {
         box.checked = !state.excluded.has(c.id);
         box.addEventListener("change", () => {

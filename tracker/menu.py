@@ -147,7 +147,8 @@ def settings_diff(cfg, fresh):
     old, new = cfg.get("overlay", {}), fresh.get("overlay", {})
     for key, label in (("capture_banner", "캡처 알림 띠"), ("next_step", "다음 할 일 안내"),
                        ("icon_capture", "아이콘 오른쪽 클릭 캡처"),
-                       ("capture_confirm", "캡처한 뒤 저장할지 묻기")):
+                       ("capture_confirm", "캡처한 뒤 저장할지 묻기"),
+                       ("capture_value", "캡처한 뒤 이번 판의 가치 보이기")):
         if old.get(key, True) != new.get(key, True):
             notes.append(f"{label}: {'켬' if new.get(key, True) else '끔'}(바로 적용).")
     send = fresh.get("register_sends_copy", True)

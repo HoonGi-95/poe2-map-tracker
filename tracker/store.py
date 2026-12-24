@@ -19,7 +19,7 @@
   캡처한 뒤 그 판이 다시 열렸다가(같은 맵 재입장) 끝났으면 캡처를 하나 더 붙인다. 판의 보상은 캡처들의 합이다.
 - 다음 판이 시작되거나 묶음을 닫을 때까지 캡처가 없던 완료 판은 SKIPPED가 되어 통계에서 빠진다.
   사용자는 판이 끝나면 보상을 보관함에 넣으므로, 캡처 없이 지나간 판의 보상은 알 수 없다.
-- 캡처할 때는 화면 이미지만 저장한다. 아이템 인식(분석)은 stats 명령에서 한다.
+- 캡처할 때는 화면 이미지만 저장한다. 아이템 인식(분석)은 따로 띄운 프로세스가 한다(캡처 직후 analyze-capture, 나머지는 stats).
 
 - 캡처에 찍힌 경로석·서판(들고 다니는 것)과 주얼은 보상에도 모름 칸에도 넣지 않는다(사용자 결정 2026-12-22, 23). 뺀 칸은
   captures.excluded에 자리와 종류만 남긴다. 여러 칸짜리 아이템(장비)도 직사각형 하나로 같은 곳에 남긴다.
@@ -147,6 +147,7 @@ COLUMNS = {
         ("league", "TEXT"),
         ("closed_at", "TEXT"),      # 사용자가 묶음을 닫은 시각. NULL이면 열려 있다
         ("source", "TEXT"),         # 손으로 고친 것: NULL(기록 그대로), 'manual'(손으로 추가), 'edited'(손으로 고침)
+        ("name", "TEXT"),           # 사용자가 통계 화면에서 붙인 이름(edits.batch_name). NULL이면 번호로만 보인다
         ("phase", "TEXT"),          # 쓰지 않는다(2026-12-23에 뺀 단계). 옛 기록의 값을 지우지 않으려고 칸만 둔다
     ],
     "runs": [
@@ -258,6 +259,11 @@ class Store:
         return self.db.execute(
             "SELECT MAX(id) FROM batches WHERE closed_at IS NULL AND league IS ?", (self.league,)
         ).fetchone()[0]
+
+    def batch_name(self, bid):
+        """사용자가 붙인 묶음 이름. 없으면 None."""
+        row = self.db.execute("SELECT name FROM batches WHERE id=?", (bid,)).fetchone()
+        return row[0] if row else None
 
     def _skip_uncaptured(self, batch_id):
         """캡처 없이 지나간 완료 판을 통계에서 뺀다. 뺀 판 수."""
@@ -566,24 +572,32 @@ class Store:
         self.db.commit()
         return row[0]
 
-    def captures(self, only_new=True):
-        """분석할 캡처 [(캡처 id, 이미지, grid dict)]. only_new: 아직 분석하지 않은 것만."""
+    def capture_run(self, cid):
+        """그 캡처가 붙은 (판 id, 묶음 id, 리그). 캡처가 없으면(버림) None."""
+        return self.db.execute("SELECT r.id, b.id, b.league FROM captures c JOIN runs r ON r.id = c.run_id"
+                               " JOIN batches b ON b.id = r.batch_id WHERE c.id=?", (cid,)).fetchone()
+
+    def captures(self, only_new=True, batch=None, run=None):
+        """분석할 캡처 [(캡처 id, 이미지, grid dict)]. only_new: 아직 분석하지 않은 것만. batch, run: 그 묶음, 그 판의 것만."""
         sql = ("SELECT c.id, c.image, c.grid FROM captures c JOIN runs r ON r.id = c.run_id"
                " WHERE r.status=? AND c.source IS NULL")       # 손으로 추가한 판의 자리(이미지 없음)는 빼고
         if only_new:
             sql += " AND c.analyzed_at IS NULL"
-        return [(cid, image, json.loads(grid))
-                for cid, image, grid in self.db.execute(sql + " ORDER BY c.id", (COMPLETED,))]
+        sql += " AND (? IS NULL OR r.batch_id=?) AND (? IS NULL OR r.id=?)"
+        return [(cid, image, json.loads(grid)) for cid, image, grid in
+                self.db.execute(sql + " ORDER BY c.id", (COMPLETED, batch, batch, run, run))]
 
     def capture_source(self, cid):
         """그 캡처의 지금 (taken_at, 이미지, grid dict). 없으면(버림) None."""
         row = self.db.execute("SELECT taken_at, image, grid FROM captures WHERE id=?", (cid,)).fetchone()
         return row and (row[0], row[1], json.loads(row[2]))
 
-    def _edited_rewards(self):
-        """사용자가 고친 적이 있는 보상 줄 id들(되돌린 편집도). 되돌려 놓은 모름 칸을 경로석·서판이라고 다시 빼지 않으려고."""
+    def _edited_rewards(self, live=False):
+        """사용자가 고친 적이 있는 보상 줄 id들(되돌린 편집도). 되돌려 놓은 모름 칸을 경로석·서판이라고 다시 빼지 않으려고.
+        live: 되돌리지 않은 편집의 것만(모름 칸을 다시 읽을 때, analysis.reread)."""
         ids = set()
-        for target, before in self.db.execute("SELECT target, before FROM edits WHERE op LIKE 'reward%'"):
+        for target, before in self.db.execute("SELECT target, before FROM edits WHERE op LIKE 'reward%'"
+                                              + (" AND undone_at IS NULL" if live else "")):
             kind, _, n = target.partition(":")
             if kind == "reward":
                 ids.add(int(n))

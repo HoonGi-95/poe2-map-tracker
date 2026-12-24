@@ -109,12 +109,13 @@ def _read(db, basis, min_unit):
     """{리그: 상태}. 상태: runs(분석이 끝난 판), unanalyzed, registry, batch 정보."""
     leagues = {}
     batch_league = {}
-    for bid, league in db.execute("SELECT id, league FROM batches ORDER BY id"):
+    for bid, league, name in db.execute("SELECT id, league, name FROM batches ORDER BY id"):
         league = league or None               # NULL과 ""는 같은 '리그 기록 없음'
         batch_league[bid] = league
         st = leagues.setdefault(league or "", {"runs": [], "unanalyzed": 0, "reg": _Registry(), "tablets": {},
-                                         "combo": {}, "batches_with_runs": {}, "priced": basis.has(league)})
+                                         "combo": {}, "names": {}, "batches_with_runs": {}, "priced": basis.has(league)})
         st["tablets"][bid] = []
+        st["names"][bid] = name
     # 서판: 묶음마다 옵션 번호들(서판 종류 포함)과 조합 키
     for bid, info in db.execute("SELECT batch_id, info FROM tablets WHERE batch_id IS NOT NULL ORDER BY id"):
         if bid not in batch_league:
@@ -484,6 +485,7 @@ def combos(st):
     for g in groups.values():
         row = group(g["runs"], st["priced"])
         row.update(label=g["label"], batches=len(g["batch_ids"]), batch_ids=sorted(g["batch_ids"]),
+                   batch_names=[st["names"][bid] for bid in sorted(g["batch_ids"])],
                    unanalyzed_runs=g["unanalyzed_runs"],
                    few=row["runs"] < MIN_RUNS or len(g["batch_ids"]) < MIN_BATCHES[TABLET])
         out.append(row)

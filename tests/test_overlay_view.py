@@ -185,6 +185,10 @@ class NowBox(unittest.TestCase):
         self.assertIn(" · 3판 · ", view.sub_line(status(**dict(out, last_run=run("died")))))
         self.assertIn(" · 3판 · ", view.sub_line(status(**dict(out, since="2026-12-09 20:06:00"))))
         self.assertEqual(view.sub_line(status(runs=3)), "묶음 3 · 3판 · 서판 2장")
+        self.assertEqual(view.sub_line(status(runs=3, batch_name="환영 셋")), "환영 셋 · 묶음 3 · 3판 · 서판 2장")
+        self.assertEqual(view.sub_line(status(runs=3, batch_name="가" * 20)), "가" * 20 + " · 3판 · 서판 2장")     # 좁으면 번호를 뺀다
+        long = view.sub_line(status(runs=3, batch_name="가" * 40))
+        self.assertTrue(len(long) == 36 and long.endswith("가… · 3판 · 서판 2장"), long)
         for last in (None, run(captures=1)):        # 기록을 켜기 전에 들어간 맵
             self.assertIn("기록하지 않는 판", self.box(in_map=True, last_run=last)[1])
 

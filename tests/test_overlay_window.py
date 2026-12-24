@@ -1,7 +1,11 @@
 """오버레이 창(tkinter). 창은 화면 밖에 투명도 0으로 만들고, 단추는 invoke()로 누른다. 다른 창에 입력을 보내지 않는다.
 시험마다 맨 앞 창이 이 프로세스의 창이 되지 않았는지(포커스를 가져가지 않았는지) 확인한다."""
 import ctypes
+import json
+import os
+import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
@@ -55,7 +59,7 @@ class Base(unittest.TestCase):
         vx, vy, vw, vh = screen_bounds()
         commands = {name: self.recorder(name) for name in
                     ("toggle", "capture", "register", "cancel", "yes", "no", "suspend", "stats", "settings", "quit",
-                     "master", "app_update", "capture_icon", "ask_capture", "keep_capture", "discard_capture")}
+                     "master", "app_update", "capture_icon", "ask_capture", "keep_capture", "discard_capture", "glyphs")}
         record_suspend = commands["suspend"]
 
         def suspend(on):
@@ -369,6 +373,173 @@ class CaptureReminderWindow(Base):
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows 전용")
+class CaptureValue(Base):
+    """캡처한 판의 가치(2026-12-24): 옆 창의 "계산 중…"이 값으로 바뀌고, 펼친 창에도 남는다. 버리기·다시 찍기·맵 입장에 지운다."""
+    KEY = (5, "t1")
+    VALUE = {"state": "value", "as_of": "2026-12-09 19:00:00", "without": False,
+             "run": {"id": 1, "seconds": 372.0, "divine": 0.82, "chaos": 164.0, "items": 13, "unknown": 0, "unpriced": 0,
+                     "excluded": {}},
+             "batch": {"runs": 3, "seconds": 1120.0, "divine": 2.41, "per_hour": 7.7, "unknown": 0, "unpriced": 0,
+                       "unanalyzed": 0}}
+    HEAD = "이번 판 약 0.82 div · 164 카오스"
+
+    def capture(self, ask=True, taken_at="t1", valuing=True, **kw):
+        self.ov.set_front(True)
+        self.ov.event(captured(ask=ask, taken_at=taken_at, valuing=valuing, **kw))
+        self.ov.set_status(status(last_run=DONE, runs=1, unconfirmed=5 if ask else None))
+        self.root.update()
+
+    def texts(self, frame=None):
+        out = []
+        for w in (frame or self.ov.popup_body).winfo_children():
+            out += self.texts(w) if isinstance(w, tk.Frame) else [w["text"]]
+        return out
+
+    def button(self, text, frame=None):
+        for w in (frame or self.ov.popup_body).winfo_children():
+            if isinstance(w, tk.Frame):
+                got = self.button(text, w)
+                if got:
+                    return got
+            elif isinstance(w, tk.Button) and w["text"] == text:
+                return w
+        return None
+
+    def test_value_fills_the_question_in_place(self):
+        self.capture()
+        self.assertIn("계산 중…", self.texts())
+        self.ov.set_value(self.KEY, self.VALUE)
+        self.assertIn(self.HEAD, self.texts())
+        self.assertNotIn("계산 중…", self.texts())
+        self.assertEqual((self.ov.popup_model.kind, self.ov.popup_job), ("capture", None))   # 여전히 답을 기다린다
+        self.button("버리기").invoke()
+        self.assertEqual(self.calls, [("discard_capture", 5)])
+
+    def test_panel_shows_it_each_time_it_is_opened(self):
+        self.capture()
+        self.ov.set_value(self.KEY, self.VALUE)
+        for _ in range(2):
+            self.ov.expand()
+            self.root.update()
+            self.assertEqual(self.ov.now_title["text"], "캡처됨 · 이번 판 0.82 div")
+            self.assertIn("이 묶음 3판  18분 40초 · 2.41 div", self.ov.now_note["text"])
+            self.assertIn("시세 ", self.ov.now_small["text"])
+            self.assertTrue(self.ov.now_small.winfo_manager())
+            self.assertFalse(self.ov.learn_btn.winfo_manager())
+            self.ov.collapse()
+        self.ov.set_status(status(in_map=True, last_run=dict(DONE, status="active")))
+        self.assertIsNone(self.ov.value)
+        self.assertIn("맵 안", self.ov.now_title["text"])
+        self.assertFalse(self.ov.now_small.winfo_manager())
+        self.ov.set_value(self.KEY, self.VALUE)         # 늦게 온 것
+        self.assertIsNone(self.ov.value)
+
+    def test_answered_before_the_value(self):
+        self.capture()
+        self.button("저장").invoke()
+        self.ov.set_status(status(last_run=DONE))
+        self.assertIsNone(self.ov.popup_model)
+        self.ov.set_value(self.KEY, self.VALUE)
+        self.assertEqual((self.ov.popup_model.kind, self.ov.popup_model.head), ("saved", self.HEAD))
+        self.assertIsNotNone(self.ov.popup_job)
+        self.ov.hide_popup()
+        self.ov.set_value(self.KEY, self.VALUE)         # 묶음 누적만 새로 온 것: 다시 띄우지 않는다
+        self.assertIsNone(self.ov.popup_model)
+
+    def test_not_asking_keeps_the_popup_until_the_value(self):
+        self.capture(ask=False)
+        self.assertEqual((self.ov.popup_model.title, self.ov.popup_job), ("저장됨", None))
+        self.ov.set_value(self.KEY, self.VALUE)
+        self.assertIn(self.HEAD, self.texts())
+        self.assertIsNotNone(self.ov.popup_job)
+        self.capture(ask=False, taken_at="t2")
+        self.ov.set_status(status(in_map=True))
+        self.assertIsNone(self.ov.popup_model)          # 계산하다 맵에 들어감
+
+    def test_other_popup_is_not_covered(self):
+        self.capture(ask=False)
+        self.ov.show_popup(view.message_popup("다른 알림", 6))
+        self.ov.set_value(self.KEY, self.VALUE)
+        self.assertIn("다른 알림", self.texts())
+        self.ov.hide_popup()
+        self.assertIn(self.HEAD, self.texts())
+
+    def test_retake_and_discard_clear_the_old_value(self):
+        self.capture()
+        self.ov.set_value(self.KEY, self.VALUE)
+        self.capture(taken_at="t2", replaced=True)
+        self.assertIn("계산 중…", self.texts())
+        self.ov.set_value(self.KEY, self.VALUE)         # 앞 그림의 늦은 결과
+        self.assertIn("계산 중…", self.texts())
+        self.assertNotIn("0.82", self.ov.now_title["text"])
+        self.button("버리기").invoke()
+        self.ov.event({"type": "discarded", "id": 5, "taken_at": "t1", "occupied": 7, "valuing": True})
+        self.assertIsNone(self.ov.popup_model)
+        self.ov.set_value(self.KEY, self.VALUE)         # 되돌아온 앞 캡처의 값은 펼친 창에만
+        self.assertIsNone(self.ov.popup_model)
+        self.assertIn("0.82", self.ov.now_title["text"])
+        self.ov.event({"type": "discarded", "id": 5, "taken_at": None, "occupied": None, "valuing": False})
+        self.assertIsNone(self.ov.value)
+
+    def test_learn_glyphs_from_the_question_does_not_answer_it(self):
+        self.capture()
+        self.ov.set_value(self.KEY, {"state": "marks"})
+        self.button("숫자 알려 주기").invoke()
+        self.assertEqual(self.calls, [("glyphs",)])
+        self.ov.event({"type": "menu", "name": "glyphs", "state": "started", "text": None})
+        self.ov.hide_popup()
+        self.assertEqual(self.ov.popup_model.kind, "capture")
+        self.ov.expand()
+        self.root.update()
+        self.assertTrue(self.ov.learn_btn.winfo_manager())
+        self.ov.learn_btn.invoke()
+        self.assertEqual(self.calls, [("glyphs",)] * 2)
+
+    def test_turned_off(self):
+        self.capture(valuing=False)
+        self.assertNotIn("계산 중…", self.texts())
+        self.assertIsNone(self.ov.value)
+        self.capture(taken_at="t2")
+        self.ov.set_reminders({"capture_value": False})
+        self.assertIsNone(self.ov.value)
+
+    def test_watch_wiring(self):
+        """진짜 watch_with_overlay로: 캡처 → 띄우기 → 값, 맵에 들어가면 끝내기, 통계 끝의 미룬 캡처 한 줄(watch_value_child.py)."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        with tempfile.TemporaryDirectory() as tmp:
+            got = subprocess.run([sys.executable, os.path.join(here, "watch_value_child.py")], capture_output=True, timeout=90,
+                                 env=dict(os.environ, POE2_TRACKER_DATA=tmp, PYTHONIOENCODING="utf-8",
+                                          PYTHONPATH=os.pathsep.join((os.path.dirname(here), here))))
+        self.assertEqual(got.returncode, 0, got.stderr.decode("utf-8", "replace"))
+        out = json.loads(got.stdout.decode("utf-8").splitlines()[-1])
+        self.assertNotIn("error", out, out)
+        self.assertIn("계산 중…", out["pending"])
+        self.assertEqual((out["head"], out["title"]), (self.HEAD, "캡처됨 · 이번 판 0.82 div"))
+        self.assertEqual(out["in map"], [None, None])
+        line = "캡처 7장은 숫자를 한 번 알려 주면 계산됩니다."
+        self.assertIn(line, " ".join(out["stats home=True"]))
+        self.assertNotIn(line, " ".join(out["stats home=False"]))
+        self.assertEqual(out["glyphs"], ["glyphs", ["open-glyphs"]])
+        self.assertIn("통계를 만드는 중입니다. 끝나면 계산합니다.", out["during stats"][0])
+        self.assertEqual(out["during stats"][1], 3)
+        for name in ("stats", "glyphs"):
+            self.assertIn("아이템 데이터를 받는 중입니다. 다 받은 뒤에 누르세요.", " ".join(out[f"{name} during update"]))
+        self.assertEqual(out["refused"], [0, 5, False])
+        self.assertTrue(out["killed at the end"])
+
+    def test_width_stays(self):
+        self.capture()
+        self.ov.expand()
+        self.root.update()
+        width = self.root.winfo_reqwidth()
+        long = dict(self.VALUE, run=dict(self.VALUE["run"], unknown=12, unpriced=3, divine=1234.5),
+                    batch=dict(self.VALUE["batch"], unknown=88, unpriced=11, unanalyzed=4, divine=12345.6))
+        self.ov.set_value(self.KEY, long)
+        self.root.update()
+        self.assertEqual(self.root.winfo_reqwidth(), width)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows 전용")
 class OverlayWindow(Base):
 
     def test_does_not_take_focus_and_hides_when_game_is_not_in_front(self):
@@ -480,6 +651,17 @@ class OverlayWindow(Base):
             self.ov.set_status(status() if on else status(recording=False, batch_id=None))
             self.root.update()
             self.assertEqual(bool(self.ov.sub.winfo_ismapped()), on)
+
+    def test_long_batch_name_stays_on_one_line(self):
+        self.ov.expand()
+        heights, widths = [], []
+        for name in (None, "가" * 40, "W" * 40):
+            self.ov.set_status(status(batch_name=name))
+            self.root.update()
+            heights.append(self.ov.sub.winfo_height())
+            widths.append(self.root.winfo_width())
+        self.assertIn("…", self.ov.sub["text"])
+        self.assertEqual((len(set(heights)), len(set(widths))), (1, 1))
 
     def test_master_row(self):
         """대가 줄(사용자 결정 2026-12-22): 이름들이 늘 한 줄에 있고 지금 것만 강조. 다른 이름을 누르면 바로 그 id로 부른다."""
