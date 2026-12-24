@@ -104,7 +104,7 @@ class SetupWindowLogFile(unittest.TestCase):
             guard.__enter__()
             self.addCleanup(guard.__exit__, None, None, None)
 
-        def window(cfg, recording=None, glyphs=None):
+        def window(cfg, recording=None, glyphs=None, new_version=None):
             try:
                 root = tk.Tk()
             except tk.TclError as err:
@@ -119,7 +119,7 @@ class SetupWindowLogFile(unittest.TestCase):
             self.addCleanup(close)
             if sys.platform == "win32":
                 self.addCleanup(self.assert_not_active)     # 창을 닫기 전에 본다
-            return SetupWindow(root, self.dir, cfg, lambda: ["Standard"], recording, glyphs)
+            return SetupWindow(root, self.dir, cfg, lambda: ["Standard"], recording, glyphs, new_version)
 
         self.window = window
 
@@ -189,8 +189,8 @@ class SetupWindowLogFile(unittest.TestCase):
         self.assertEqual(w.path_entry.get(), long)          # [직접 입력]에는 줄이지 않은 경로
 
     def test_required_notice_is_on_one_line_and_does_not_widen_the_window(self):
-        for cfg in (self.cfg, self.configured()):
-            w = self.window(cfg)
+        for make in (lambda: self.cfg, self.configured):       # 처음 실행을 먼저 본다(configured()가 설정을 저장한다)
+            w = self.window(make())
             w.root.update_idletasks()
             self.assertEqual(w.notice.cget("text"),
                              "This product isn't affiliated with or endorsed by Grinding Gear Games in any way.")
@@ -201,15 +201,24 @@ class SetupWindowLogFile(unittest.TestCase):
         """1366x768의 작업 영역(작업 표시줄과 제목 줄을 뺀 약 690)에 가장 긴 알림까지 들어간다."""
         from tracker import setupwindow
         from tracker.theme import px
-        for cfg in (self.cfg, self.configured()):
-            w = self.window(cfg, recording=lambda: 7, glyphs=("칸 53px: 글자 모양이 없습니다. " * 4, lambda: True))
-            if not w.more:
+        for make, first in ((lambda: self.cfg, True), (self.configured, False)):
+            w = self.window(make(), recording=lambda: 7, glyphs=("칸 53px: 글자 모양이 없습니다. " * 4, lambda: True),
+                            new_version="10.10.10")
+            other = self.window(make())
+            other.root.update_idletasks()
+            plain = other.side.winfo_reqwidth()
+            self.assertEqual(w.first_time, first)
+            w.root.update_idletasks()
+            self.assertEqual(w.glyphs_card.frame.winfo_manager(), "" if first else "pack")
+            if first:
                 w.toggle_more()
+                self.assertEqual(w.glyphs_card.frame.winfo_manager(), "pack")
             w.toggle_path()
             w.say(setupwindow.LOCKED.format(bid=7), "warn")
             w.root.update_idletasks()
             self.assertLessEqual(w.root.winfo_reqheight(), px(w.root, 690))
             self.assertLessEqual(w.root.winfo_reqwidth(), px(w.root, 1340))
+            self.assertEqual(w.side.winfo_reqwidth(), plain)        # 새 버전 글이 카드를 넓히지 않는다(제목과 겹치지 않는다)
 
     def test_reminder_switches_save_only_what_changed(self):
         w = self.window(self.cfg)
@@ -290,6 +299,17 @@ class SetupWindowLogFile(unittest.TestCase):
         w.update_check.set(False)
         w.save()
         self.assertIs(w.saved["update_check"], False)
+
+    def test_stats_can_open_in_the_browser(self):
+        cfg = {**self.cfg, "log_path": self.real, "log_path_candidates": [self.real]}
+        w = self.window(cfg)
+        self.assertNotIn("stats_window", w.changes())       # 기본은 프로그램 창
+        w.stats_app.set(False)
+        w.save()
+        self.assertEqual(w.saved["stats_window"], "browser")
+        w = self.window({**cfg, "stats_window": "browser"})
+        w.stats_app.set(True)
+        self.assertEqual(w.changes()["stats_window"], "app")
 
     def test_league_and_log_file_cannot_change_while_recording(self):
         open_batch = [7]

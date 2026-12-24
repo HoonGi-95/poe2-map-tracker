@@ -113,7 +113,16 @@
     tablets: (league) => get("/api/tablets", { league }),
     /** 편집 기록(최근 것부터) */
     edits: () => get("/api/edits"),
-    ping: () => get("/api/ping"),
+    /** 화면이 열려 있다고 알림. 응답의 server가 이 화면을 준 서버와 다르면 새 서버로 바뀐 것이다.
+     *  look이면 기록이 바뀌었는지도 보고, 바뀌었으면 rev가 는다(edit.js) */
+    ping: (page, server, look) => get("/api/ping", { page, server, look: look ? "1" : "0" }),
+    /** 화면이 닫힌다고 알림. 창이 닫히는 중에도 보내지게 keepalive로, 응답은 기다리지 않는다 */
+    bye: (page) => {
+      fetch(new URL("/api/bye", window.location.href), {
+        method: "POST", keepalive: true, cache: "no-store", credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-Tracker-Token": EDIT_TOKEN }, body: JSON.stringify({ page }),
+      }).catch(() => {});
+    },
     shutdown: () => post("/api/shutdown", {}),
     /** 글자 모양: 답할 칸(캡처를 읽어 찾는다, 처음 몇 초), 만들기(문제가 없으면 이 PC에 저장), 지우기 */
     marksCells: (cell) => get("/api/marks/cells", { cell }),
@@ -579,7 +588,39 @@
 
   const impl = API_MODE === "http" ? http : API_MODE === "static" ? staticApi(window.TRACKER_DATA) : mockApi();
 
+  // ---- 창(docs/web-api.md "여는 방법")
+
+  const BASE_TITLE = document.title || "poe2-tracker 통계";
+
+  // 프로그램 창(tracker/statswindow.py가 ?window=app을 붙인다)으로 처음 열면 크기를 정한다. 그 뒤는 Edge가 기억하는 크기를
+  // 쓰도록 다시 바꾸지 않는다. 보통 탭에서는 브라우저가 resizeTo를 무시한다
+  function firstSize() {
+    if (new URLSearchParams(window.location.search || "").get("window") !== "app") return;
+    try {
+      if (window.localStorage.getItem("tracker.window.sized")) return;
+      window.localStorage.setItem("tracker.window.sized", "1");
+    } catch (err) {
+      return;       // 기억하지 못하면 열 때마다 사용자가 바꾼 크기를 덮게 되므로 두지 않는다
+    }
+    window.resizeTo(Math.min(1280, window.screen.availWidth), Math.min(800, window.screen.availHeight));
+  }
+  firstSize();
+
+  // 읽기 전용 화면: 창이 앞으로 올 때 data.js를 다시 읽어, stats가 그 사이 새로 만들었으면 화면을 다시 연다
+  if (API_MODE === "static") {
+    const made = window.TRACKER_DATA.generated_at;
+    window.addEventListener("focus", () => {
+      const script = document.createElement("script");
+      script.src = `data.js?${Date.now()}`;
+      script.onload = () => { script.remove(); if (window.TRACKER_DATA.generated_at !== made) window.location.reload(); };
+      script.onerror = () => script.remove();
+      document.head.append(script);
+    });
+  }
+
   window.TrackerAPI = Object.freeze({
+    /** 창 제목: "글 · poe2-tracker 통계". 프로그램이 떠 있는 통계 창을 이 끝으로 찾는다(tracker/statswindow.py) */
+    title: (text) => { document.title = `${text} · ${BASE_TITLE}`; },
     mode: API_MODE,
     /** static 구현: stats가 이 화면을 만든 시각. 그 밖은 null */
     generatedAt: API_MODE === "static" ? window.TRACKER_DATA.generated_at : null,

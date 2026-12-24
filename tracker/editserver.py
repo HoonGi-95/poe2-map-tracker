@@ -13,7 +13,11 @@
   /api/marks/without(그 칸 크기를 '모양 없이 분석'으로 고르거나 끔. settings.json에 남고 분석은 다음 stats가 한다).
   기록(DB)은 읽기만 한다.
 - 밖으로 요청을 보내지 않는다. 시세는 stats가 받아 둔 파일만 쓴다(통계를 만든 그 시세).
-- 저절로 꺼진다: 화면이 열려 있는 동안 1분마다 /api/ping을 보낸다. 요청이 idle_seconds(기본 10분) 동안 없으면 끈다.
+- 저절로 꺼진다: 화면은 닫힐 때 /api/bye를 보낸다. 열린 화면이 더 없고 LEAVE_SECONDS 동안 요청도 없으면 끈다(새로 고침이면 곧
+  요청이 온다). 닫힌 것을 듣지 못한 때를 위해 화면은 1분마다 /api/ping을 보내고, 요청이 idle_seconds(기본 10분) 동안 없으면 끈다.
+  다만 닫힌다고 알리지 않은 화면이 있고 통계 창이 떠 있으면 끄지 않는다(오래 가려진 창은 브라우저가 멈춰 ping이 끊길 수 있다).
+- 창을 열어 둔 채 게임을 하면 watch가 새 판과 캡처를 적는다. 보이는 화면의 ping 때만 DB가 바뀌었는지 보고(PRAGMA data_version),
+  바뀐 묶음만 다시 읽어 rev를 올린다. 화면은 rev가 바뀌면 다시 그린다. 캡처 분석과 시세 받기는 하지 않는다(stats만 한다).
   화면의 [편집 끝내기]나 콘솔의 Ctrl+C로도 끈다. 할 일이 없을 때는 30초마다 한 번 깨어 시간만 본다.
 - 요청은 한 번에 하나씩 처리한다. 연결마다 읽기·쓰기 시간 제한(request_timeout, 기본 5초)을 둬서, 연결만 하고 요청을
   보내다 멈춘 연결은 끊고 다음 요청과 저절로 꺼짐으로 넘어간다. 연결 하나에 요청 하나(HTTP/1.0, keep-alive 없음).
@@ -37,12 +41,15 @@ from .edits import EditError, Editor
 # 여기도 따라 는다(리뷰 #36: 옵션 분석 파일이 빠졌던 것)
 PAGES = dict({"/": "index.html", "/index.html": "index.html", "/edit.js": "edit.js"},
              **{f"/{name}": name for name in webdata.WEB_FILES})
+ICON = "/icon.png"       # 창·탭의 아이콘. 파일이 아니라 트레이와 같은 그림을 그려서 준다
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".js": "text/javascript; charset=utf-8", ".png": "image/png"}
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self';"
        " base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 MAX_BODY = 64 * 1024
 IDLE_SECONDS = 600
+LEAVE_SECONDS = 15      # 마지막 화면이 닫힌 뒤 새로 고침을 기다리는 시간
+MAX_PAGES = 50          # 기억하는 열린 화면 수
 # 연결 하나에서 다음 데이터가 올 때까지(받기), 응답을 다 보낼 때까지(보내기) 기다리는 시간(초). 넘으면 응답 없이 끊는다.
 # 잰 것(docs/web-api.md "멈춘 연결"): 브라우저의 정상 요청은 연결 뒤 16ms 안에 요청 줄이, 머리와 본문은 1ms 안에 왔다
 # (CPU를 코어 수의 두 배로 바쁘게 한 때 포함). 느린 PC와 잠깐 멈추는 때를 넉넉히 보고 5초. 멈춘 연결 하나가 다음 요청을
@@ -69,6 +76,9 @@ OPS = {     # 화면이 보내는 op -> (Editor 메서드, 받는 값)
     "rewards.delete": ("rewards_delete", ("rewards",)),
     "undo": ("undo", ("edit",)),
 }
+
+
+PAGE_ID = re.compile(r"[0-9a-z]{8,40}")
 
 
 class BadRequest(Exception):
@@ -98,8 +108,39 @@ class Site:
         self.run_batch = {}         # 판 id(글) -> 묶음 id
         self._options = None        # 옵션 분석 {리그: 응답}. 처음 열 때 계산하고, 편집하면 버린다
         self._unknown = {}          # 모름 칸 몰아 보기(리그별). 옵션 분석과 같게 편집하면 버린다
+        self._version = None        # DB를 마지막으로 본 때(PRAGMA data_version)와 그때의 묶음마다의 모습(_marks)
+        self._marks_seen = {}
         self._sigs = {}             # 모름 칸의 그림 서명(unknown_cells). 편집해도 그대로 쓴다(그림은 바뀌지 않는다)
+        self.catch_up()
         self.refresh()
+
+    def _batch_marks(self):
+        """묶음마다의 모습(판·캡처·서판의 수와 상태). 다르면 그 묶음이 바뀐 것이다."""
+        out = {}
+        for sql in (
+                "SELECT id, closed_at FROM batches",
+                "SELECT batch_id, MAX(id), TOTAL(seconds), GROUP_CONCAT(status || deaths || IFNULL(master, '') || "
+                "(waystone IS NULL)) FROM runs GROUP BY batch_id",
+                "SELECT r.batch_id, COUNT(*), MAX(c.taken_at), TOTAL(c.analyzed_at IS NOT NULL), TOTAL(c.unknown)"
+                " FROM captures c JOIN runs r ON r.id = c.run_id GROUP BY r.batch_id",
+                "SELECT batch_id, COUNT(*), MAX(id) FROM tablets WHERE batch_id IS NOT NULL GROUP BY batch_id"):
+            for bid, *rest in self.db.execute(sql):
+                out.setdefault(bid, []).append(rest)
+        return out
+
+    def catch_up(self):
+        """다른 프로세스(watch)가 DB를 바꿨으면 바뀐 묶음만 다시 읽는다. 화면에 보일 것이 바뀌었으면 True.
+        이 서버의 편집은 data_version을 바꾸지 않고, 편집한 묶음은 이미 다시 만들었다."""
+        version = self.db.execute("PRAGMA data_version").fetchone()[0]
+        if version == self._version:
+            return False
+        marks = self._batch_marks()
+        changed = {bid for bid in marks.keys() | self._marks_seen.keys() if marks.get(bid) != self._marks_seen.get(bid)}
+        first, self._version, self._marks_seen = self._version is None, version, marks
+        if first or not changed:
+            return False
+        self.refresh(changed)
+        return True
 
     def refresh(self, bids=None):
         """bids: 다시 만들 묶음 id들. None이면 모두. 옵션 분석과 모름 칸은 리그 전체를 보는 계산이라 통째로 버린다."""
@@ -206,8 +247,24 @@ class Server(HTTPServer):
     allow_reuse_address = False
 
     def __init__(self, site, editor, web_dir, captures_dir, token=None, idle_seconds=IDLE_SECONDS, clock=time.monotonic,
-                 log=print, request_timeout=REQUEST_TIMEOUT):
-        super().__init__(("127.0.0.1", 0), Handler)
+                 log=print, request_timeout=REQUEST_TIMEOUT, port=None, view="", leave_seconds=LEAVE_SECONDS,
+                 window_open=lambda: False):
+        """port: 전에 쓰던 포트. 비어 있으면 다시 쓰고(떠 있는 통계 창이 새 서버를 그대로 쓴다), 아니면 빈 포트를 새로 고른다.
+        view: 전 서버의 화면이 이 서버로 넘어오며 옮겨 갈 화면. window_open(): 통계 창이 떠 있는지(끄기 직전에만 부른다)."""
+        port = port if type(port) is int and 1024 <= port <= 65535 else 0
+        try:
+            super().__init__(("127.0.0.1", port), Handler)
+        except OSError:
+            if not port:
+                raise
+            super().__init__(("127.0.0.1", 0), Handler)
+        self.id = secrets.token_hex(8)      # 화면이 서버가 바뀐 것을 알아보는 표시. 비밀이 아니다
+        self.view = view
+        self.leave_seconds = leave_seconds
+        self.window_open = window_open
+        self.rev = 0                        # 다른 프로세스가 기록을 바꿔 다시 읽은 횟수
+        self.pages = {}                     # 열린 화면의 표시 -> 마지막으로 들은 때
+        self._icon = None
         self.site = site
         self.editor = editor
         self.web_dir = web_dir
@@ -218,6 +275,7 @@ class Server(HTTPServer):
         self.clock = clock
         self.log = log
         self.last_seen = clock()
+        self.requests = 0       # 받은 요청 수. 시계는 눈금이 굵어(15ms) 잇따른 요청을 가르지 못한다
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         self.port = self.server_address[1]
@@ -230,15 +288,64 @@ class Server(HTTPServer):
 
     def page(self):
         """index.html: 모의 데이터 줄 대신 토큰과 edit.js."""
+        self.look()         # 새로 고침(F5)이면 그 사이의 기록까지 보인다
         with open(os.path.join(self.web_dir, "index.html"), encoding="utf-8") as f:
             page = f.read()
         return webdata.fill_slot(page, f'<meta name="tracker-edit-token" content="{self.token}">\n'
+                                       f'<meta name="tracker-server" content="{self.id}">\n'
+                                       f'<meta name="tracker-rev" content="{self.rev}">\n'
                                        '<script src="edit.js"></script>')
+
+    def heard(self):
+        self.last_seen = self.clock()
+        self.requests += 1
+
+    def icon(self):
+        if self._icon is None:
+            self._icon = webdata.icon_png()
+        return self._icon
+
+    def look(self):
+        if self.site.catch_up():
+            self.rev += 1
+
+    def ping(self, page, server, look):
+        """화면이 살아 있다고 알림. look: 화면이 보이는 중이라 기록이 바뀌었는지도 본다(가려진 동안에는 보지 않는다). 전 서버의 화면(server가 다름)은 곧 다시 읽으므로 세지 않는다."""
+        if server == self.id and PAGE_ID.fullmatch(page) and (page in self.pages or len(self.pages) < MAX_PAGES):
+            self.pages[page] = self.clock()
+        if look:
+            self.look()
+        return {"ok": True, "server": self.id, "view": self.view, "rev": self.rev}
+
+    def _hidden_window(self):
+        """닫힌다고 알리지 않은 화면이 있고 통계 창이 떠 있는지."""
+        try:
+            return bool(self.pages) and bool(self.window_open())
+        except OSError:
+            return False
+
+    def bye(self, page):
+        """화면이 닫힘(새로 고침도 같다). 남은 화면이 없으면 leave_seconds 뒤에 한 번 보고 끈다."""
+        self.pages.pop(page, None)
+        timer = threading.Timer(self.leave_seconds, self._left, (self.requests,))
+        timer.daemon = True
+        timer.start()
+
+    def _left(self, requests):
+        with self.lock:
+            now = self.clock()
+            quiet = self.requests == requests and not any(now - t <= self.idle_seconds for t in self.pages.values())
+        if quiet and not self.stopped.is_set() and not self._hidden_window():
+            self.log("[편집 서버] 통계 화면이 닫혀 끕니다.")
+            self.stop()
 
     def watch_idle(self, every=30):
         """요청이 idle_seconds 동안 없으면 끈다. every초마다 한 번 깨어 시간만 본다(따로 스레드에서)."""
         while not self.stopped.wait(every):
             if self.clock() - self.last_seen > self.idle_seconds:
+                if self._hidden_window():
+                    self.last_seen = self.clock()       # 다음은 또 idle_seconds 뒤에 본다
+                    continue
                 self.log(f"[편집 서버] {self.idle_seconds // 60}분 동안 화면에서 요청이 없어 끕니다.")
                 self.stop()
 
@@ -302,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._host_ok():
             return self._error(403, "허용하지 않는 주소입니다.")
-        self.server.last_seen = self.server.clock()
+        self.server.heard()
         url = urlsplit(self.path)
         path, query = url.path, parse_qs(url.query, keep_blank_values=True)   # 리그가 없는 기록은 league=""
         try:
@@ -322,8 +429,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.server.page(), TYPES[".html"])
             with open(os.path.join(self.server.web_dir, name), "rb") as f:
                 return self._send(200, f.read(), TYPES[os.path.splitext(name)[1]])
+        if path == ICON:
+            return self._send(200, self.server.icon(), TYPES[".png"])
         if path == "/api/ping":
-            return self._send(200, {"ok": True})
+            return self._send(200, self.server.ping(query.get("page", [""])[0], query.get("server", [""])[0],
+                                                    query.get("look") == ["1"]))
         if path == "/api/leagues":
             return self._send(200, site.leagues())
         if path == "/api/batches":
@@ -394,13 +504,13 @@ class Handler(BaseHTTPRequestHandler):
         raw = self._read_body()
         if not self._host_ok() or not self._write_ok():
             return self._error(403, "허용하지 않는 요청입니다.")
-        self.server.last_seen = self.server.clock()
+        self.server.heard()
         path = urlsplit(self.path).path
         if path == "/api/shutdown":
-            self._send(200, {"ok": True, "message": "편집 서버를 껐습니다. 이 탭은 닫아도 됩니다."})
+            self._send(200, {"ok": True, "message": "편집 서버를 껐습니다. 이 창은 닫아도 됩니다."})
             self.server.log("[편집 서버] 화면에서 끄기를 눌러 끕니다.")
             return self.server.stop()
-        if path not in ("/api/edit", "/api/marks/make", "/api/marks/delete", "/api/marks/without"):
+        if path not in ("/api/edit", "/api/bye", "/api/marks/make", "/api/marks/delete", "/api/marks/without"):
             return self._error(404, "없는 주소입니다.")
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
             return self._error(415, "JSON으로 보내세요.")
@@ -410,6 +520,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
         except ValueError:
             return self._error(400, "요청을 읽지 못했습니다.")
+        if path == "/api/bye":
+            with self.server.lock:
+                self.server.bye(str(body.get("page")) if isinstance(body, dict) else "")
+            return self._send(200, {"ok": True})
         if path != "/api/edit":
             return self._marks(path, body)
         if not isinstance(body, dict) or body.get("op") not in OPS:

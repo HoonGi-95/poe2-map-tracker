@@ -154,7 +154,8 @@ function makeWindow(opts) {
   document.childNodes.push(html);
   html.parentNode = document;
   document.activeElement = document.body;
-  document.title = "";
+  document.title = opts.title || "";
+  document.visibilityState = "visible";
   document.createElement = (t) => new Element(t);
   document.createElementNS = (_, t) => new Element(t);
   document.createTextNode = (t) => new Text(t);
@@ -172,9 +173,12 @@ function makeWindow(opts) {
     },
     get href() { return `${opts.origin || "file:///site/index.html"}${hash}`; },
     search: opts.search || "",
+    reload() { window.reloads++; },
   };
   let selection = "";
   const window = {
+    reloads: 0, resized: [], screen: opts.screen, resizeTo: (w, h) => { window.resized.push([w, h]); },
+    fire: (t) => { for (const f of winListeners[t] || []) f(new Event(t)); },
     document, location, Node, Element, Text, Event,
     console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {}, Promise, URL, URLSearchParams, JSON,
     localStorage: opts.localStorage || storage(), sessionStorage: opts.sessionStorage || storage(),
@@ -204,6 +208,7 @@ function boot(dir, files, opts) {
     return el;
   };
   if (opts.token) document.head.append(h("meta", { name: "tracker-edit-token", content: opts.token }));
+  if (opts.server) document.head.append(h("meta", { name: "tracker-server", content: opts.server }), h("meta", { name: "tracker-rev", content: "0" }));
   const item = (name, label, slot) => {
     const li = h("li", slot ? { "data-slot": name } : {}, h("a", { href: `#/${name === "home" ? "" : name}`, "data-view": name }, label));
     li.hidden = !!slot;
@@ -222,7 +227,7 @@ function boot(dir, files, opts) {
     win.loaded.push(el.attrs.src);
     setTimeout(() => {
       try {
-        vm.runInContext(fs.readFileSync(path.join(dir, el.attrs.src), "utf8"), ctx, { filename: el.attrs.src });
+        vm.runInContext(fs.readFileSync(path.join(dir, el.attrs.src.split("?")[0]), "utf8"), ctx, { filename: el.attrs.src });
       } catch (err) {
         if (el.onerror) el.onerror(err);
         return;

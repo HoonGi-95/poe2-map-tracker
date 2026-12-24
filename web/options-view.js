@@ -71,7 +71,7 @@
     if (state.league !== res.league) Object.assign(state, { league: res.league, query: "", kind: "all", hideFew: false, selected: null });
     ctx.showLeague(res.league);
     ctx.showBasis(res.prices, res.all !== null && res.all.runs > 0);
-    document.title = `옵션 비교 · ${ui.leagueLabel(res.league)} · 맵 런 통계`;
+    window.TrackerAPI.title(`옵션 비교 · ${ui.leagueLabel(res.league)}`);
 
     const title = h("h2", { class: "sr", tabindex: "-1", text: `${ui.leagueLabel(res.league)}의 옵션 비교` });
     if (!res.all || !res.all.runs) {

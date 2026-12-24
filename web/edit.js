@@ -14,14 +14,23 @@
  * 다른 파일의 화면(알아보지 못한 칸, unknown-view.js)은 스스로 고치고 TrackerEdit.notify로 알림 줄을 쓴다.
  * 화면이 읽어 둔 응답은 어느 쪽에서 고쳤든 api.js의 쓰는 요청이 보낸 뒤 버리게 한다(TrackerAPI.afterWrite).
  * app.js는 그런 화면에서도 decorate를 불러 바닥줄과 ping이 돌게 한다.
- * 서버는 화면이 열려 있는 동안 1분마다 보내는 ping이 10분 동안 없으면 저절로 꺼진다.
+ * 서버는 화면이 닫히면 꺼진다(닫힐 때 보내는 bye). 듣지 못했으면 1분마다 보내는 ping이 10분 동안 없을 때 꺼진다.
+ * [통계]를 다시 누르면 새 서버가 같은 포트로 뜨고 프로그램은 이 창을 앞으로 가져온다. 그때 ping으로 서버가 바뀐 것을 알고 다시 읽는다.
+ * 창을 열어 둔 채 게임을 하면 새 판이 생긴다. 보이는 동안의 ping이 바뀐 것(rev)을 알려 주면 보던 자리에서 다시 그린다. 가려진 동안은
+ * 1분마다 ping만 보내고 그리지 않으며, 다시 보일 때 한 번 확인한다.
  */
 (function () {
   "use strict";
 
   const PING_MS = 60 * 1000;
+  const PAGE = Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 8).padEnd(6, "0")).join("");   // 이 화면의 표시
   let ctx = null;             // 마지막 decorate의 ctx(app.js의 도우미)
+  let shown = null;           // 마지막 decorate의 화면 이름
   let alive = true;           // 편집 서버가 응답하는지
+  let ended = false;          // [편집 끝내기]로 껐는지
+  let rev = null;             // 마지막으로 들은 기록의 rev
+  let stale = false;          // 기록이 바뀌었는데 아직 다시 그리지 않음
+  let checking = false;
   let toast = null;
 
   const api = () => window.TrackerAPI.editing;
@@ -493,13 +502,14 @@
     stop.addEventListener("click", async () => {
       try {
         const res = await api().shutdown();
+        ended = true;
         dead(res.message);
       } catch (err) {
         dead(err.message);
       }
     });
     foot.append(h("p", { class: "edit-foot" }, log, " ", stop,
-      h("span", { class: "muted small", text: " 편집 서버는 이 화면을 닫고 10분 뒤 저절로 꺼집니다." })));
+      h("span", { class: "muted small", text: " 편집 서버는 이 화면을 닫으면 저절로 꺼집니다." })));
   }
 
   function dead(text) {
@@ -508,21 +518,68 @@
     showToast(text || "편집 서버가 꺼졌습니다. 고치려면 오버레이의 [통계]로 다시 여세요.", null, "warn");
   }
 
+  const meta = (name) => {
+    const el = document.querySelector(`meta[name="${name}"]`);
+    return el ? el.getAttribute("content") : null;
+  };
+
+  async function check() {
+    if (checking) return;
+    checking = true;
+    const mine = meta("tracker-server");
+    let res = null;
+    try {
+      res = await api().ping(PAGE, mine, document.visibilityState !== "hidden");
+    } catch (err) {
+      if (alive) dead(null);
+      return;
+    } finally {
+      checking = false;
+    }
+    if (!mine || !res.server) return;
+    if (res.server !== mine || !alive) {        // 새 서버로 바뀌었거나, 끊겼다가 다시 응답한다
+      if (res.server !== mine && /^#\//.test(res.view || "")) window.location.hash = res.view;
+      window.location.reload();
+      return;
+    }
+    if (rev === null) rev = meta("tracker-rev");
+    if (String(res.rev) !== rev) { rev = String(res.rev); stale = true; }
+    if (stale) redraw();
+  }
+
+  // 바뀐 기록을 다시 그린다. 사용자가 적거나 고르는 중이면 두었다가 다음 확인 때 다시 본다
+  function redraw() {
+    if (document.visibilityState === "hidden" || document.querySelector("dialog[open]")) return;
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || "")) return;
+    stale = false;
+    if (shown === "unknown" || shown === "glyphs") ctx.forget();     // 고른 칸과 적은 답을 지우지 않는다. 다음 화면부터 새 기록
+    else ctx.reload();
+  }
+
+  function refreshButton() {
+    const btn = document.getElementById("refresh");
+    if (!btn) return;
+    btn.hidden = false;
+    btn.addEventListener("click", async () => {
+      await check();
+      if (alive) { stale = false; await ctx.reload(); }
+    });
+  }
+
   function heartbeat() {
-    setInterval(async () => {
-      if (!alive) return;
-      try {
-        await api().ping();
-      } catch (err) {
-        dead(null);
-      }
-    }, PING_MS);
+    refreshButton();
+    check();
+    setInterval(() => { if (!ended) check(); }, PING_MS);   // 끊긴 뒤에도 본다. 새 서버가 떴으면 이 창을 이어 쓴다
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState !== "hidden") check(); });
+    window.addEventListener("pagehide", () => { if (alive) api().bye(PAGE); });
   }
 
   let started = false;
   window.TrackerEdit = Object.freeze({
     decorate(view, res, c) {
       ctx = c;
+      shown = view;
       if (!started) { started = true; footer(); heartbeat(); }
       if (!api()) return;
       if (view === "batches") batchesView(res);

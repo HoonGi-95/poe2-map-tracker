@@ -34,7 +34,7 @@
       Object.assign(state, { league: res.league, shown: PAGE, skipped: new Set(), excluded: new Set(), all: new Set() });
     }
     ctx.showLeague(res.league);
-    document.title = `알아보지 못한 칸 · ${ctx.leagueLabel(res.league)} · 맵 런 통계`;
+    window.TrackerAPI.title(`알아보지 못한 칸 · ${ctx.leagueLabel(res.league)}`);
     const editing = ctx.api.editing && window.TrackerEdit && window.TrackerEdit.alive() ? ctx.api.editing : null;
     const ui = { ctx, h, res, editing, redraw: () => render(ctx) };
 

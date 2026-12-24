@@ -442,7 +442,7 @@ class Site(unittest.TestCase):
         script = r"""
 const fs = require("fs"), vm = require("vm");
 function load(dir, files, search) {
-  const ctx = { window: {}, URL, URLSearchParams, setTimeout, console };
+  const ctx = { window: { addEventListener() {} }, URL, URLSearchParams, setTimeout, console };
   ctx.window.location = { href: "file:///x", search };
   const loaded = [];
   ctx.document = { createElement: () => ({}), head: { append(s) {

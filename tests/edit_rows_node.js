@@ -71,7 +71,7 @@ class El {
   close() { this.open = false; }
 }
 
-const document = { body: new El("body"), activeElement: null, createElement: (t) => new El(t), getElementById: () => null };
+const document = { addEventListener: () => {}, body: new El("body"), activeElement: null, createElement: (t) => new El(t), getElementById: () => null, querySelector: () => null };
 
 // app.js의 h와 같은 모양
 function h(tag, attrs, ...kids) {
@@ -97,7 +97,7 @@ const editing = {
   undo: async (id) => { calls.push({ op: "undo", id }); return { message: "되돌렸습니다." }; },
   ping: async () => ({}),
 };
-const sandbox = { console, setTimeout, clearTimeout, setInterval: () => 0, document, location: { hash: "#/batch/5" } };
+const sandbox = { console, setTimeout, clearTimeout, setInterval: () => 0, addEventListener: () => {}, document, location: { hash: "#/batch/5" } };
 sandbox.window = sandbox;
 sandbox.TrackerAPI = { editing };
 vm.createContext(sandbox);

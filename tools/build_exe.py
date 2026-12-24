@@ -73,16 +73,13 @@ def icon_file():
     """트레이 아이콘의 그림으로 만든 .ico의 내용. 256은 PNG로, 나머지는 아이콘 자원 그대로 넣는다."""
     if REPO not in sys.path:
         sys.path.insert(0, REPO)
-    from tracker.png import encode_png
-    from tracker.tray import draw, icon_resource
+    from tracker.tray import icon_png, icon_resource
     images = []
     for size in ICON_SIZES:
         if size < 256:
             images.append(icon_resource(size))
             continue
-        rgba = bytearray(draw(size))
-        rgba[0::4], rgba[2::4] = rgba[2::4], rgba[0::4]
-        images.append(encode_png(size, size, [bytes(rgba[y * size * 4:(y + 1) * size * 4]) for y in range(size)]))
+        images.append(icon_png(size))
     head, offset = struct.pack("<HHH", 0, 1, len(images)), 6 + 16 * len(images)
     for size, data in zip(ICON_SIZES, images):
         head += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), offset)

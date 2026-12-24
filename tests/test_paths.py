@@ -193,7 +193,7 @@ class Migrate(OldDataCase):
         def other_finishes(old, stage):
             counts = real(old, stage)
             shutil.copytree(stage, self.new)    # 다른 watch가 같은 기록을 먼저 옮겨 놓았다(안내 파일은 아직)
-            with open(os.path.join(self.new, "other.txt"), "w") as f:
+            with open(os.path.join(self.new, "other.txt"), "w", encoding="utf-8") as f:
                 f.write("먼저 옮긴 쪽")
             return counts
         with mock.patch.object(paths, "verify", other_finishes):

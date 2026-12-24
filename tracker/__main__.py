@@ -949,6 +949,7 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
             cfg["inventory_grid"] = grid
             g = Grid(grid["x"], grid["y"], grid["pitch"], grid["cols"], grid["rows"])
             ctx["loop"].call(lambda: setattr(ctx["actions"], "grid", g), "칸 바꾸기")
+        cfg["stats_window"] = fresh.get("stats_window")
         cfg["register_sends_copy"] = send = bool(fresh.get("register_sends_copy", True))
         ctx["loop"].call(lambda: setattr(ctx["loop"], "copy_on", send and not image), "Ctrl+C 보내기 설정")
         print(f"  [설정] {text}")
@@ -1150,29 +1151,33 @@ def stats(cfg, open_browser=True, reanalyze=False, read_only=False):
     if icons:
         print(f"  {icons}.")
     if open_browser:
-        url = None if read_only else start_edit_server()
-        os.startfile(url or path)
+        from . import statswindow
+        url, same = (None, True) if read_only else start_edit_server()
+        statswindow.show(url or path, cfg.get("stats_window"), reuse=same or not url)
 
 
 EDIT_SERVER_READY = "[편집 서버] 주소 "
 
 
-def start_edit_server(timeout=60):
-    """편집 서버(stats-server)를 따로 프로세스로 띄우고 그 주소를 돌려준다. 띄우지 못하면 None(읽기 전용 화면을 연다).
+def start_edit_server(timeout=60, view=""):
+    """편집 서버(stats-server)를 따로 프로세스로 띄우고 (주소, 전과 같은 포트인지)를 돌려준다. 띄우지 못하면 주소가 None(읽기
+    전용 화면을 연다). 같은 포트면 떠 있는 통계 창이 새 서버를 그대로 쓴다. view: 그 창이 옮겨 갈 화면("#/glyphs").
     전에 띄운 편집 서버가 남아 있으면 먼저 끈다(시세가 다른 두 화면이 함께 고치지 않게).
-    서버는 이 명령이 끝나도 남는다. 화면의 [편집 끝내기], 또는 화면을 닫고 10분 뒤 저절로 꺼진다."""
+    서버는 이 명령이 끝나도 남는다. 화면의 [편집 끝내기]나 화면을 닫으면 꺼진다(닫힌 것을 듣지 못하면 10분 뒤)."""
     import subprocess
     import threading
     from .menu import CREATE_NO_WINDOW, command
 
-    stop_edit_server()
+    if stop_edit_server():
+        wait_edit_server_gone()
+    before = edit_server_info().get("port")
     try:
-        proc = subprocess.Popen(command("stats-server"), cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(command("stats-server", *([f"--view={view}"] if view else [])), cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, env=dict(os.environ, PYTHONIOENCODING="utf-8"),
                                 creationflags=CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
     except OSError as err:
         print(f"편집 서버를 띄우지 못해 읽기 전용 화면을 엽니다: {err}")
-        return None
+        return None, False
     got = {}
 
     def first_lines():
@@ -1192,34 +1197,51 @@ def start_edit_server(timeout=60):
     if not url:
         proc.kill()
         print("편집 서버를 띄우지 못해 읽기 전용 화면을 엽니다. " + " ".join(got.get("lines", [])[-3:]))
-        return None
+        return None, False
     print(f"고칠 수 있는 통계 화면: {url}")
     print("  이 주소는 이 PC 안에서만 열립니다. 다 고쳤으면 화면 아래의 [편집 끝내기]를 누르세요."
-          " 누르지 않아도 화면을 닫고 10분 뒤 저절로 꺼집니다.")
-    return url
+          " 누르지 않아도 화면을 닫으면 저절로 꺼집니다.")
+    return url, url == f"http://127.0.0.1:{before}/"
+
+
+def edit_server_info():
+    """데이터 폴더의 logs/stats-server.json. 켜져 있는 동안 포트·토큰·pid, 꺼진 뒤에는 마지막 포트만. 없으면 {}."""
+    try:
+        with open(os.path.join(paths.path("logs"), "stats-server.json"), encoding="utf-8") as f:
+            info = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def wait_edit_server_gone(timeout=3):
+    """끄기를 부탁한 서버가 포트를 놓을 때까지(토큰을 지울 때까지) 잠깐 기다린다. 새 서버가 그 포트를 이어 쓰게."""
+    until = time.monotonic() + timeout
+    while "token" in edit_server_info() and time.monotonic() < until:
+        time.sleep(0.05)
 
 
 def stop_edit_server():
-    """전에 띄운 편집 서버가 남아 있으면 끈다(데이터 폴더 logs/stats-server.json의 주소와 토큰으로, 이 PC 안 요청 하나)."""
+    """전에 띄운 편집 서버가 남아 있으면 끈다(데이터 폴더 logs/stats-server.json의 주소와 토큰으로, 이 PC 안 요청 하나).
+    서버가 부탁을 받았으면 True."""
     import urllib.request
-    info_path = os.path.join(paths.path("logs"), "stats-server.json")
+    info = edit_server_info()
     try:
-        with open(info_path, encoding="utf-8") as f:
-            info = json.load(f)
         port = int(info["port"])
         req = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown", data=b"{}", method="POST", headers={
             "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}",
             "X-Tracker-Token": str(info["token"])})
         urllib.request.urlopen(req, timeout=3).close()
+        return True
     except (OSError, ValueError, KeyError, TypeError):
-        pass        # 없거나 이미 꺼졌다
+        return False    # 없거나 이미 꺼졌다
 
 
-def edit_server(cfg, foreground=False):
+def edit_server(cfg, foreground=False, view=""):
     """편집 서버(숨은 명령 stats-server). stats가 띄운다. 시세는 받아 둔 파일만 쓴다(요청하지 않는다).
     첫 줄에 주소를 찍은 뒤 출력은 데이터 폴더의 logs/stats-server.log로 보낸다(띄운 쪽이 파이프를 닫으므로)."""
     import threading
-    from . import editserver, itemtext
+    from . import editserver, itemtext, statswindow
     from .actions import now_text
     from .edits import Editor
     from .gamedata import GameData
@@ -1247,7 +1269,9 @@ def edit_server(cfg, foreground=False):
     from .marks_learn import Desk
     desk = Desk(store.db, cfg, ROOT, image_dir(), now_text, builder.capture_view, log)
     server = editserver.Server(editserver.Site(store.db, builder, now_text(), marks=desk), editor,
-                               os.path.join(ROOT, "web"), image_dir(), log=log)
+                               os.path.join(ROOT, "web"), image_dir(), log=log,
+                               port=edit_server_info().get("port"), view=view,
+                               window_open=lambda: statswindow.find_window(statswindow.TITLE))
     info_path = os.path.join(logs, "stats-server.json")
     with open(info_path, "w", encoding="utf-8") as f:
         json.dump({"port": server.port, "token": server.token, "pid": os.getpid()}, f)
@@ -1265,8 +1289,9 @@ def edit_server(cfg, foreground=False):
         try:
             with open(info_path, encoding="utf-8") as f:
                 mine = json.load(f).get("pid") == os.getpid()
-            if mine:
-                os.remove(info_path)
+            if mine:        # 포트는 남긴다. 떠 있는 통계 창을 다음 서버가 이어 쓰게
+                with open(info_path, "w", encoding="utf-8") as f:
+                    json.dump({"port": server.port}, f)
         except (OSError, ValueError):
             pass
         log("껐습니다.")
@@ -1470,10 +1495,12 @@ def setup(cfg, new_version=None):
             store.db.close()
 
     def open_glyphs():
-        """편집 서버를 띄우고 브라우저로 [글자 모양]을 연다(이 PC 안. 밖으로 요청하지 않는다)."""
-        url = start_edit_server()
+        """편집 서버를 띄우고 통계 창에 [글자 모양]을 연다(이 PC 안. 밖으로 요청하지 않는다)."""
+        from . import statswindow
+        view = "#/glyphs"
+        url, same = start_edit_server(view=view)
         if url:
-            os.startfile(url + "#/glyphs")
+            statswindow.show(url, cfg.get("stats_window"), reuse=same, view=view)
         return bool(url)
 
     changes = open_setup(None, cfg, lambda: fetch_leagues(cfg), recording, (glyph_status_text(cfg), open_glyphs),
@@ -1599,6 +1626,7 @@ def main():
     st.add_argument("--read-only", action="store_true", help="고칠 수 있는 화면(편집 서버) 대신 만든 파일을 그대로 연다")
     ss = sub.add_parser("stats-server", help=argparse.SUPPRESS)     # stats가 띄우는 편집 서버
     ss.add_argument("--foreground", action="store_true", help="출력을 이 콘솔에 남긴다(Ctrl+C로 끈다)")
+    ss.add_argument("--view", default="", help=argparse.SUPPRESS)   # 떠 있던 통계 창이 옮겨 갈 화면
     u = sub.add_parser("update-data")
     u.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)  # watch가 스스로 띄움: 못 받은 아이콘은 다시 요청하지 않음
     t = sub.add_parser("tablets", help="지금 묶음의 서판 보기")
@@ -1645,7 +1673,7 @@ def main():
         grid_xy = tuple(float(v) for v in args.grid.split(",")) if args.grid else None
         scan_image(cfg, args.image, grid_xy, args.pitch)
     elif args.cmd == "stats-server":
-        edit_server(cfg, args.foreground)
+        edit_server(cfg, args.foreground, args.view)
     else:
         stats(cfg, not args.no_open, args.reanalyze, args.read_only)
 

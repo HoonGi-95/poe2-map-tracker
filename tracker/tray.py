@@ -129,6 +129,14 @@ def draw(size):
     return bytes(out)
 
 
+def icon_png(size):
+    """draw의 그림을 PNG로(통계 화면의 아이콘, 실행 파일 아이콘의 256px)."""
+    from .png import encode_png
+    rgba = bytearray(draw(size))
+    rgba[0::4], rgba[2::4] = rgba[2::4], rgba[0::4]
+    return encode_png(size, size, [bytes(rgba[y * size * 4:(y + 1) * size * 4]) for y in range(size)])
+
+
 def icon_resource(size):
     """draw의 그림을 아이콘 자원(BITMAPINFOHEADER + 아래에서 위로 BGRA + 1비트 마스크)으로."""
     pixels, row = draw(size), size * 4

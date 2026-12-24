@@ -55,6 +55,8 @@
 
 지운 요청 (2026-12-22, `decisions.md`): 가이드 창(Edge가 여는 페이지), 빌드 가져오기의 옵션 문구·젬 아이콘(Exiled Exchange 2 `stats.ndjson`, GGG 이미지 서버), 게임 파일 이름표의 표 구조(GitHub `poe-tool-dev/dat-schema`), 패시브 트리 자료(GitHub `grindinggear/poe2-skilltree-export`), 빌드 공유 링크(PoB AI가 보내던 것)와 이 PC 안의 PoB AI 확인. 다시 넣으려면 새 요청으로 보고 사용자에게 먼저 확인한다. 그때의 조건은 git 기록의 이 문서에 있다.
 
+통계 창과 Edge (2026-12-24, `web-api.md` "여는 방법"): 프로그램이 새로 보내는 요청은 없다. 화면은 127.0.0.1이나 파일만 읽는다. 다만 통계 창을 Microsoft Edge로 띄우므로, 평소 Edge를 쓰지 않던 사람은 Edge가 켜지면서 스스로 하는 통신(업데이트 확인, 동기화 등)이 생길 수 있다. 무엇을 보내는지는 재지 않았다. `--no-first-run`(처음 실행 안내를 띄우지 않음, Chromium의 명령 줄 값. Microsoft의 공식 목록은 찾지 못함)만 준다. 배경 통신을 끄는 값(`--disable-background-networking` 등)은 쓰지 않는다: 평소 프로필이라 그 뒤 사용자가 여는 보통 창의 업데이트·보호 기능까지 꺼질 수 있다. 원하지 않으면 설정 `stats_window`를 `browser`로 둔다.
+
 이 PC 안의 요청: `stats`가 앞서 띄운 편집 서버를 끄는 요청과 통계 화면의 편집 요청은 `127.0.0.1`로만 간다(`web-api.md`).
 
 카카오 거래소 조회는 아직 만들지 않았다(보내는 요청 없음). 조건은 `rewards-and-pricing.md`에 있다. 거래소 data(`api/trade2/data/items`, `/stats`)도 부르지 않는다.

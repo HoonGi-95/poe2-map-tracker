@@ -49,7 +49,8 @@ def release(tag="v0.2.0", prefix=PREFIX, data=b"x" * 10, **more):
 
 class Versions(unittest.TestCase):
     def test_numbers_are_compared_part_by_part(self):
-        for tag, now, expected in (("v0.1.1", "0.1.0", True), ("0.1.10", "0.1.9", True), ("v1", "0.9.9", True),
+        for tag, now, expected in (("v0.1.1", "0.1.0", True), ("v0.2.0", "0.1.1", True), ("v0.1.1", "0.2.0", False),
+                                   ("0.1.10", "0.1.9", True), ("v1", "0.9.9", True),
                                    ("v0.1.0", "0.1.0", False), ("v0.1", "0.1.0", False), ("v0.0.9", "0.1.0", False),
                                    ("v0.2.0-beta", "0.1.0", False), ("latest", "0.1.0", False), ("", "0.1.0", False),
                                    (None, "0.1.0", False), ("v0.2.0", "?", False), ("v٣.0", "0.1.0", False)):
@@ -157,7 +158,7 @@ class Check(Server):
 
     def test_found_line(self):
         info = self.serve(zipped(FILES))
-        with mock.patch("builtins.print") as out:
+        with mock.patch("builtins.print") as out, mock.patch("tracker.__version__", "0.1.1"):
             self.assertEqual(uf.check_main(self.cfg, None), 0)
         self.assertEqual(json.loads(out.call_args.args[0].removeprefix(uf.FOUND)), info)
 

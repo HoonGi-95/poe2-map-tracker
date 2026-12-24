@@ -23,7 +23,7 @@
   async function render(ctx) {
     const { h } = ctx;
     const editing = ctx.api.editing && window.TrackerEdit && window.TrackerEdit.alive() ? ctx.api.editing : null;
-    document.title = "글자 모양 익히기 · 맵 런 통계";
+    window.TrackerAPI.title("글자 모양 익히기");
     const head = h("div", { class: "view-head" }, ctx.todoLink(), h("h2", { tabindex: "-1", text: "글자 모양 익히기" }));
     const intro = h("div", { class: "notice" },
       h("p", { text: "보상 칸 왼쪽 위의 개수(숫자)와 오른쪽 아래의 등급 표시(II, XVII 등)를 읽으려면 이 PC의 화면에서 본 글자 모양이 필요합니다. "

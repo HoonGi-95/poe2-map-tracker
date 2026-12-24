@@ -192,7 +192,7 @@ class Site(Base):
     def test_files_and_page(self):
         index = self.write()
         self.assertEqual(sorted(os.listdir(self.out)), ["api.js", "app.js", "batch-1.js", "batch-2.js", "data.js",
-                                                        "glyphs-view.js", "index.html", "options-view.js",
+                                                        "glyphs-view.js", "icon.png", "index.html", "options-view.js",
                                                         "options.css", "options.js",
                                                         "style.css", "unknown-view.js", "unknown.js"])
         page = open(index, encoding="utf-8").read()
@@ -305,7 +305,7 @@ class Site(Base):
         self.write()
         script = """
 const fs = require("fs"), vm = require("vm");
-const ctx = { window: {}, URL, URLSearchParams, setTimeout, console };
+const ctx = { window: { addEventListener() {} }, URL, URLSearchParams, setTimeout, console };
 ctx.window.location = { href: "file:///x", search: "" };
 const dir = process.argv[1];
 const loaded = [];

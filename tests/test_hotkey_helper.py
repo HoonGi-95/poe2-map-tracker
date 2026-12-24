@@ -160,11 +160,15 @@ class RealHelper(unittest.TestCase):
         self.assertIn("다른 Windows 계정", why)
         self.assertEqual(self.spawn.procs[0].wait(10), hh.EXIT_OTHER_USER)
 
-    def test_declined_and_not_elevated(self):
+    def test_declined(self):
         def declined(file, params, directory):
             raise OSError(None, "취소", None, hh.ERROR_CANCELLED)
         link, why = hh.Link.start(ROOT, log=lambda t: None, launch=declined)
         self.assertEqual((link, why), (None, "관리자 권한 요청을 거절했습니다"))
+
+    def test_not_elevated(self):
+        if hh.is_elevated():
+            self.skipTest("관리자 권한으로 돌고 있어 일반 권한 도우미를 띄울 수 없음(GitHub 러너가 그렇다)")
         link, why = hh.Link.start(ROOT, log=lambda t: None, launch=self.spawn)     # 일반 권한 도우미는 쓰지 않는다
         self.assertIsNone(link)
         self.assertIn("관리자 권한으로 뜨지 않았습니다", why)

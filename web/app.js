@@ -653,7 +653,7 @@
     const list = await loadList(league);
     if (token !== renderToken) return;
     renderTop("home", list.league, list);
-    document.title = `요약 · ${leagueLabel(list.league)} · 맵 런 통계`;
+    window.TrackerAPI.title(`요약 · ${leagueLabel(list.league)}`);
     const title = h("h2", { class: "sr", tabindex: "-1", text: `${leagueLabel(list.league)} 요약` });
     if (!list.batches.length) {
       $main.replaceChildren(title, emptyRecords());
@@ -844,7 +844,7 @@
       rec = null;
       const slot = h("div");
       $main.replaceChildren(h("h2", { class: "sr", tabindex: "-1", text: "기록" }), emptyRecords(), slot);
-      document.title = `기록 · ${leagueLabel(list.league)} · 맵 런 통계`;
+      window.TrackerAPI.title(`기록 · ${leagueLabel(list.league)}`);
       decorate("batches", list, { slot });
       return;
     }
@@ -870,7 +870,7 @@
     }
     me.batchId = batch.batch.id;
     me.runId = shownRun;
-    document.title = `묶음 ${batch.batch.id}${where.run ? ` 판 ${run.run.number}` : ""} · 맵 런 통계`;
+    window.TrackerAPI.title(`묶음 ${batch.batch.id}${where.run ? ` 판 ${run.run.number}` : ""}`);
     if (!sameBatch) {
       me.batch = batch;
       me.allRuns = !!(old && old.batchId === me.batchId && old.allRuns);     // 고친 뒤 다시 그릴 때는 펼친 판 표 그대로
@@ -1328,7 +1328,7 @@
     const list = await loadList(league);
     if (token !== renderToken) return;
     renderTop("todo", list.league, list);
-    document.title = `정리할 것 · ${leagueLabel(list.league)} · 맵 런 통계`;
+    window.TrackerAPI.title(`정리할 것 · ${leagueLabel(list.league)}`);
     const d = todoFacts(list);
     const badge = (n) => (n ? h("span", { class: "badge", text: fmtInt(n) }) : null);
     const card = (name, title, n, text, link) => h("section", { class: "card", "data-card": name }, h("h3", null, title, " ", badge(n)),
@@ -1421,7 +1421,7 @@
       loadList(lg).then((list) => { if (token === renderToken) { renderBadge(list); renderBasis(list.prices, list.batches.length > 0); } }, () => {});
     };
     refresh();
-    document.title = `${view.label || name} · 맵 런 통계`;
+    window.TrackerAPI.title(`${view.label || name}`);
     await view.render({
       main: $main, league: lg, api, h,
       alive: () => token === renderToken,
@@ -1554,7 +1554,7 @@
       return;
     }
     if (api.mode === "http") {
-      $foot.append(h("p", { class: "muted small", text: "이 화면은 이 PC 안에서만 열리는 편집 서버가 보여 줍니다. 가치는 통계를 열 때 받은 시세로 계산합니다." }));
+      $foot.append(h("p", { class: "muted small", text: "이 화면은 이 PC 안에서만 열리는 편집 서버가 보여 줍니다. 열어 두면 새 판과 캡처가 저절로 나타납니다. 캡처 분석과 새 시세는 은신처에서 [통계]를 누를 때만 합니다." }));
       return;
     }
     if (api.mode !== "mock") return;

@@ -1,0 +1,261 @@
+"""통계 화면을 프로그램 창으로 여는 길(tracker/statswindow.py)과 그 창을 이어 쓰는 것. Edge와 브라우저는 띄우지 않는다:
+가짜 실행기로 명령 줄만 본다."""
+import contextlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from unittest import mock
+
+from tracker import __main__ as main
+from tracker import editserver, menu, paths, settings, statswindow as sw, tray, webdata
+from tracker.store import Store
+
+from test_editserver import ServerBase
+from test_webdata import ROOT, Base
+
+EDGE = r"C:\Edge dir\msedge.exe"
+URL = "http://127.0.0.1:5123/"
+
+
+class Opening(unittest.TestCase):
+    def show(self, target=URL, mode="app", reuse=False, view="", edge=EDGE, windows=(), fail=()):
+        """(결과, 띄운 것들, 앞으로 가져온 창들, 콘솔 글)."""
+        started, fronted, out = [], [], io.StringIO()
+
+        def start(*args):
+            started.append(args)
+            if args[0] in fail:
+                raise OSError("막힘")
+        with contextlib.redirect_stdout(out):
+            got = sw.show(target, mode, reuse, view, start=start, edge=lambda: edge,
+                          find=lambda title: sw.find_window(title, windows), front=fronted.append)
+        return got, started, fronted, out.getvalue()
+
+    def test_edge_app_window(self):
+        got, started, _, said = self.show(view="#/glyphs")
+        self.assertEqual(got, "app")
+        self.assertEqual(started, [(EDGE, "open", f"--app={URL}?window=app#/glyphs --no-first-run", r"C:\Edge dir", 1)])
+        self.assertEqual(said, "")
+
+    def test_read_only_file(self):
+        path = os.path.join(tempfile.gettempdir(), "가 나", "index.html")
+        got, started, _, _ = self.show(path)
+        args = started[0][2]
+        self.assertEqual(got, "app")
+        self.assertTrue(args.startswith("--app=file:///"), args)
+        self.assertIn("/%EA%B0%80%20%EB%82%98/index.html?window=app --no-first-run", args)      # 빈칸과 한글이 있어도 인자 하나
+        self.assertEqual(self.show(path, mode="browser")[1], [(path,)])
+
+    def test_browser_when_chosen(self):
+        got, started, fronted, said = self.show(mode="browser", reuse=True, view="#/glyphs", windows=[(7, sw.TITLE)])
+        self.assertEqual((got, started, fronted, said), ("browser", [(URL + "#/glyphs",)], [], ""))
+
+    def test_browser_when_edge_is_missing_or_fails(self):
+        got, started, _, said = self.show(edge=None)
+        self.assertEqual((got, started), ("browser", [(URL,)]))
+        self.assertIn("찾지 못해", said)
+        got, started, _, said = self.show(fail=(EDGE,))
+        self.assertEqual((got, started[1:]), ("browser", [(URL,)]))
+        self.assertIn("띄우지 못해", said)
+
+    def test_open_window_is_used_again(self):
+        windows = [(1, f"요약 · Standard · {sw.TITLE} - Microsoft\u200b Edge"), (2, "다른 창"),
+                   (3, f"요약 · Standard · {sw.READ_ONLY_TITLE}"), (4, f"요약 · Standard · {sw.TITLE}")]
+        got, started, fronted, _ = self.show(reuse=True, windows=windows)
+        self.assertEqual((got, started, fronted), ("front", [], [4]))
+        self.assertEqual(self.show("x.html", reuse=True, windows=windows)[2], [3])      # 읽기 전용은 읽기 전용 창만
+        self.assertEqual(self.show(reuse=False, windows=windows)[0], "app")             # 포트가 바뀌었으면 새 창
+        self.assertEqual(self.show(reuse=True, windows=windows[:3])[0], "app")
+
+    def test_find_edge(self):
+        env = {"ProgramFiles(x86)": r"C:\PF86", "ProgramFiles": r"C:\PF"}
+        installed = os.path.join(r"C:\PF", "Microsoft", "Edge", "Application", "msedge.exe")
+        self.assertEqual(sw.find_edge(env, lambda p: True, [EDGE]), EDGE)
+        self.assertEqual(sw.find_edge(env, lambda p: p == installed, [EDGE]), installed)
+        self.assertIsNone(sw.find_edge(env, lambda p: False, [EDGE]))
+        self.assertIsNone(sw.find_edge({}, lambda p: True, []))
+
+    def test_titles_match_the_page(self):
+        with open(os.path.join(ROOT, "web", "index.html"), encoding="utf-8") as f:
+            self.assertIn(f"<title>{sw.TITLE}</title>", f.read())
+
+
+class EveryWayUsesOneDoor(unittest.TestCase):
+    """stats(기본, --read-only, 서버를 띄우지 못함)와 설정 창의 글자 모양이 모두 statswindow.show를 부른다."""
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.data, True)
+        env = mock.patch.dict(os.environ, {paths.ENV: self.data})
+        env.start()
+        self.addCleanup(env.stop)
+        Store(paths.path("db"), "Standard").db.close()
+        self.cfg = settings.load(ROOT)
+
+    def stats(self, server, **kw):
+        with mock.patch.object(sw, "show") as show, mock.patch.object(main, "start_edit_server", return_value=server) as start, \
+                contextlib.redirect_stdout(io.StringIO()):
+            main.stats(self.cfg, **kw)
+        return show.call_args, start.call_count
+
+    def test_stats(self):
+        page = os.path.join(self.data, "stats", "index.html")
+        self.assertEqual(self.stats((URL, True)), (mock.call(URL, "app", reuse=True), 1))
+        self.assertEqual(self.stats((URL, False)), (mock.call(URL, "app", reuse=False), 1))
+        self.assertEqual(self.stats((None, False)), (mock.call(page, "app", reuse=True), 1))
+        self.assertEqual(self.stats(None, read_only=True), (mock.call(page, "app", reuse=True), 0))
+        self.assertEqual(self.stats(None, open_browser=False), (None, 0))
+        self.cfg["stats_window"] = "browser"
+        self.assertEqual(self.stats((URL, True))[0].args, (URL, "browser"))
+
+    def test_setting_is_told(self):
+        text = menu.settings_diff(self.cfg, dict(self.cfg, stats_window="browser"))[1]
+        self.assertIn("기본 브라우저", text)
+        self.assertNotIn("통계 화면", menu.settings_diff(self.cfg, dict(self.cfg))[1])
+
+    def test_next_server_takes_the_same_port(self):
+        """진짜 stats-server 프로세스를 두 번(창 없음): 두 번째가 첫 번째를 끄고 같은 포트를 쓴다."""
+        info = lambda: json.load(open(os.path.join(self.data, "logs", "stats-server.json"), encoding="utf-8"))
+        self.addCleanup(main.wait_edit_server_gone)
+        self.addCleanup(main.stop_edit_server)
+        with contextlib.redirect_stdout(io.StringIO()):
+            first, same = main.start_edit_server()
+            self.assertFalse(same)
+            old = info()
+            second, same = main.start_edit_server(view="#/glyphs")
+        self.assertEqual((second, same), (first, True))
+        self.assertNotEqual(info()["token"], old["token"])
+        with urllib.request.urlopen(second + "api/ping", timeout=5) as res:
+            self.assertEqual(json.load(res)["view"], "#/glyphs")
+        self.assertTrue(main.stop_edit_server())
+        main.wait_edit_server_gone()
+        self.assertEqual(info(), {"port": old["port"]})     # 토큰은 지우고 포트만 남긴다
+        self.assertFalse(main.stop_edit_server())
+
+
+class Leaving(ServerBase):
+    def ping(self, page, server=None, look=False):
+        return self.get(f"/api/ping?page={page}&server={server or self.server.id}{'&look=1' if look else ''}")[1]
+
+    def bye(self, page, token=True):
+        hdrs = {"Origin": f"http://{self.host}"}
+        if token:
+            hdrs["X-Tracker-Token"] = self.server.token
+        return self.request("POST", "/api/bye", {"page": page}, hdrs)[0]
+
+    def test_stops_after_the_last_page_closes(self):
+        self.server.leave_seconds = 0.2
+        self.ping("a" * 24), self.ping("b" * 24)
+        self.assertEqual(self.bye("a" * 24), 200)
+        time.sleep(0.5)
+        self.assertFalse(self.server.stopped.is_set())      # 다른 화면이 열려 있다
+        self.assertEqual(self.bye("b" * 24), 200)
+        self.assertTrue(self.server.stopped.wait(3))
+
+    def test_reload_keeps_the_server(self):
+        self.server.leave_seconds = 0.3
+        self.ping("a" * 24)
+        self.bye("a" * 24)
+        self.request("GET", "/")
+        time.sleep(0.7)
+        self.assertFalse(self.server.stopped.is_set())
+
+    def test_open_window_keeps_the_server(self):
+        """오래 가려져 화면이 멈춘 창: ping이 없어도 창이 떠 있으면 끄지 않는다. 창이 없어지면 끈다."""
+        now, there, asked = [0.0], [True], []
+        self.server.clock = lambda: now[0]
+        self.server.window_open = lambda: asked.append(1) or there[0]
+        self.ping("a" * 24)
+        watcher = threading.Thread(target=self.server.watch_idle, args=(0.01,), daemon=True)
+        watcher.start()
+        time.sleep(0.1)
+        self.assertEqual(asked, [])                 # 10분이 지나기 전에는 창을 찾지 않는다
+        now[0] = self.server.idle_seconds + 1
+        time.sleep(0.2)
+        self.assertEqual((len(asked), self.server.stopped.is_set()), (1, False))
+        there[0] = False
+        now[0] *= 2
+        self.assertTrue(self.server.stopped.wait(3))
+        watcher.join(3)
+
+    def test_new_runs_show_up_without_opening_again(self):
+        """창을 열어 둔 동안 watch가 적은 판: 보이는 화면의 ping에서만 보고, 바뀐 묶음만 다시 읽는다. 분석은 하지 않는다."""
+        other = sqlite3.connect(os.path.join(self.tmp, "runs.sqlite"), timeout=10)
+        self.addCleanup(other.close)
+        runs = lambda: len(self.get("/api/batches/2")[1]["runs"])
+        self.assertEqual(self.ping("a" * 24, look=True)["rev"], 0)
+        other.execute("INSERT INTO state (key, value) VALUES ('x', '1')")       # 화면과 상관없는 쓰기
+        other.commit()
+        self.assertEqual(self.ping("a" * 24, look=True)["rev"], 0)
+        summary = lambda: self.get("/api/batches?league=Standard")[1]["batches"][1]["unanalyzed_runs"]
+        before, waiting = runs(), summary()
+        other.execute("INSERT INTO runs (batch_id, area, seed, level, started_at, ended_at, seconds, status)"
+                      " VALUES (2, 'MapNew', 9, 80, '2027-01-01 10:00:00', '2027-01-01 10:05:00', 300, 'completed')")
+        rid = other.execute("SELECT MAX(id) FROM runs").fetchone()[0]
+        other.execute("INSERT INTO captures (run_id, taken_at, image, grid) VALUES (?, '2027-01-01 10:06:00', 'x.png',"
+                      " '{\"x\": 0, \"y\": 0, \"pitch\": 52, \"cols\": 2, \"rows\": 1}')", (rid,))
+        other.commit()
+        self.assertEqual(self.ping("a" * 24)["rev"], 0)             # 가려진 화면
+        with mock.patch.object(self.server.site, "refresh", wraps=self.server.site.refresh) as refresh:
+            self.assertEqual(self.ping("a" * 24, look=True)["rev"], 1)
+        self.assertEqual(refresh.call_args.args, ({2},))
+        self.assertEqual(self.ping("a" * 24, look=True)["rev"], 1)
+        self.assertEqual(runs(), before + 1)
+        self.assertEqual(self.get(f"/api/runs/{rid}")[0], 200)
+        self.assertEqual(summary(), waiting + 1)
+        self.assertIsNone(other.execute("SELECT analyzed_at FROM captures WHERE run_id = ?", (rid,)).fetchone()[0])
+
+    def test_bye_needs_the_token(self):
+        self.server.leave_seconds = 0.05
+        self.assertEqual(self.bye("a" * 24, token=False), 403)
+        time.sleep(0.3)
+        self.assertFalse(self.server.stopped.is_set())
+
+    def test_pages_of_another_server_are_not_counted(self):
+        self.assertEqual(self.ping("a" * 24, "0" * 16)["server"], self.server.id)
+        self.ping("<script>")
+        self.assertEqual(self.server.pages, {})
+        for n in range(editserver.MAX_PAGES + 5):
+            self.ping(f"{n:08d}")
+        self.assertEqual(len(self.server.pages), editserver.MAX_PAGES)
+
+    def test_icon_and_server_mark(self):
+        status, headers, raw = self.request("GET", "/icon.png")
+        self.assertEqual((status, headers["Content-Type"], raw), (200, "image/png", tray.icon_png(64)))
+        self.assertIn(f'<meta name="tracker-server" content="{self.server.id}">'.encode(), self.request("GET", "/")[2])
+
+    def test_taken_port_falls_back_to_a_free_one(self):
+        other = editserver.Server(None, None, "", "", port=self.server.port)
+        self.addCleanup(other.server_close)
+        self.assertNotEqual(other.port, self.server.port)
+
+
+@unittest.skipUnless(shutil.which("node"), "node가 없음")
+class Page(Base):
+    def test_page_side(self):
+        site = os.path.join(self.tmp, "stats")
+        webdata.write_site(site, os.path.join(ROOT, "web"), self.builder(), "2026-12-24 10:00:00")
+        with open(os.path.join(site, "index.html"), encoding="utf-8") as f:
+            self.assertIn(f"<title>{sw.READ_ONLY_TITLE}</title>", f.read())
+        run = subprocess.run(["node", os.path.join(ROOT, "tests", "stats_window_node.js"), os.path.join(ROOT, "web"), site],
+                             capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), {
+            "first": [[1280, 800]], "second": [], "small": [[1093, 574]], "tab": [],
+            "ping": True, "title": "요약 · poe2-tracker 통계", "same": 0, "dead": [0, False],
+            "changed": [1, "#/glyphs"], "badView": [1, "#/batch/3"],
+            "bye": ["/api/bye", "POST", True, "t0k", True],
+            "quiet": 0, "redrawn": ["reload"], "hidden": [1, "0"], "typing": 1, "after": 2, "glyphs": "forget", "back": 1,
+            "staticSame": 0, "staticNew": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

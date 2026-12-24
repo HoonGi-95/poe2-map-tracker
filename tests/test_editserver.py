@@ -282,7 +282,7 @@ class Stalled(ServerBase):
                 started = time.monotonic()
                 status, res = self.get("/api/ping")             # 멈춘 연결 뒤에 줄 서 있다가 답을 받는다
                 waited = time.monotonic() - started
-                self.assertEqual((status, res), (200, {"ok": True}))
+                self.assertEqual((status, res["ok"]), (200, True))
                 self.assertGreater(waited, self.REQUEST_TIMEOUT - 0.05)
                 self.assertLess(waited, self.REQUEST_TIMEOUT + 2)
                 self.assertTrue(self.closed_by_server(s))

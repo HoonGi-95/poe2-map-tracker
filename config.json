@@ -119,6 +119,7 @@
     "origin": "https://assets.poe.ninja",
     "trim": 4
   },
+  "stats_window": "app",
   "update_check": true,
   "update": {
     "repository": "HoonGi-95/poe2-map-tracker",

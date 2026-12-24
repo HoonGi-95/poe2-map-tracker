@@ -26,6 +26,7 @@ from urllib.parse import quote
 from .itemtext import tablet_label
 from .pricing import PriceBasis
 from .runs import ACTIVE, COMPLETED
+from .statswindow import READ_ONLY_TITLE, TITLE
 from .store import AREA_NAME, SKIPPED, excluded_kinds, excluded_list
 
 SHOWN = (COMPLETED, SKIPPED, ACTIVE)     # 묶음 상세에 넣는 판. died, abandoned는 통계에 없다
@@ -34,6 +35,12 @@ WEB_FILES = ("style.css", "api.js", "app.js", "options.css", "options-view.js", 
 # index.html은 그 줄을 뺀 자리 표시(PACKED_SLOT, tools/build_exe.py가 바꿈. docs/distribution.md). 어느 쪽이든 바꿔 쓴다
 MOCK_SLOT = '<script src="mock-data.js"></script>'
 PACKED_SLOT = "<!-- tracker-data -->"
+
+
+def icon_png():
+    """화면의 아이콘(index.html이 부르는 icon.png). 트레이 아이콘과 같은 그림을 그려서 만든다(저장소에 그림 파일을 두지 않는다)."""
+    from .tray import icon_png as draw_png
+    return draw_png(64)
 
 
 def fill_slot(page, replacement):
@@ -391,7 +398,10 @@ def write_site(out_dir, web_dir, builder, generated_at):
         shutil.copyfile(os.path.join(web_dir, name), os.path.join(out_dir, name))
     with open(os.path.join(web_dir, "index.html"), encoding="utf-8") as f:
         page = f.read()
+    page = page.replace(f"<title>{TITLE}</title>", f"<title>{READ_ONLY_TITLE}</title>")
     _write(os.path.join(out_dir, "index.html"), fill_slot(page, '<script src="data.js"></script>'))
+    with open(os.path.join(out_dir, "icon.png"), "wb") as f:
+        f.write(icon_png())
     lists, run_batch, written = {}, {}, set()
     runs_of = builder.run_ids_by_batch()        # 묶음 순서대로 함께 넘긴다
     pending = next(runs_of, None)
