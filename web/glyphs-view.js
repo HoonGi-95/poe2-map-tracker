@@ -2,7 +2,7 @@
  *
  * 흐름(편집 서버로 열었을 때만, api.editing). 화면을 새로 캡처하지 않는다.
  * 1. 첫 화면: 왜 하는지와 칸 하나의 예.
- * 2. 한 칸씩 묻기: 아직 모르는 모양이 가장 많이 든 칸부터(plan). 0~9를 두 칸씩 봤거나 물어볼 칸이 없으면 끝낸다.
+ * 2. 한 칸씩 묻기: 아직 모르는 모양이 가장 많이 든 칸부터(plan). 0~9를 두 칸씩 봤거나, 남은 숫자가 있을 만한 칸이 없으면 끝낸다.
  * 3. 서버가 익히고(tracker/marks_learn.py make) 답한 칸을 다시 읽어 본다. 잘못 친 것 같은 칸(doubts)만 되묻는다.
  *    저장되면 서버가 미룬 캡처의 계산을 따로 프로세스로 띄우고, 화면은 도는 동안만 진행을 묻는다.
  * 숫자가 다 모이지 않아도 저장한다. 없는 숫자가 든 칸은 '모름'이 된다.
@@ -15,7 +15,9 @@
   const TITLE = "숫자 알려 주기";
   const DIGITS = "0123456789".split("");
   const POLL_MS = 1000;           // 계산이 도는 동안만
-  const GIVE_UP = 2;              // 같은 모양을 이만큼 건너뛰면 더 묻지 않는다
+  const GIVE_UP = 2;              // 같은 모양을 이만큼 건너뛰면 더 묻지 않는다(한 자리에만 나온 모양은 한 번)
+  const LONE_TRIES = 2;           // 얻은 것 없이 이만큼 물었으면, 한 자리에만 나온 모양뿐인 칸은 더 묻지 않는다
+  const TRIES = 4;                // 얻은 것 없이 이만큼 물었으면 남은 숫자는 캡처에 없는 것으로 본다
 
   const key = (c) => `${c.capture_id}|${c.row}|${c.col}`;
   // answers: 칸 -> {count, sure}. trail: 물어본 차례(이전 칸으로 돌아갈 때). fresh: 전에 익힌 것을 버리고 처음부터
@@ -34,32 +36,55 @@
   // 숫자마다 두 칸에서 본다: 한 칸에서만 보면 잘못 친 것을 알아낼 길이 없다(두 칸이면 모양이 서로 어긋나 서버가 되묻는다)
   const TWICE = 2;
 
+  // 물었지만 얻은 것이 없는 칸 수: 건너뛰었거나, 친 숫자를 모두 이미 두 칸에서 본 칸
+  function futile(res) {
+    const seen = new Map(state.fresh ? [] : res.learned.map((d) => [d, TWICE]));
+    let n = 0;
+    for (const c of state.trail) {
+      const a = state.answers.get(key(c)), digits = a ? [...new Set(a.count)] : [];
+      if (!digits.some((d) => (seen.get(d) || 0) < TWICE)) n += 1;
+      for (const d of digits) seen.set(d, (seen.get(d) || 0) + 1);
+    }
+    return n;
+  }
+
   // 다음에 물을 칸과 앞으로 물을 칸 수 어림. 아직 모르는 모양이 많은 칸부터, 그다음은 한 번만 본 숫자가 든 칸.
-  // 같으면 다른 칸에도 자주 나오는 모양이 든 칸(아이콘 조각은 한 번만 나온다)
+  // 같으면 다른 칸에도 자주 나오는 모양이 든 칸(아이콘 조각은 한 번만 나온다). 자주: 나온 자리의 수. 같은 아이템이 캡처마다
+  // 같은 자리에 있으면 한 번으로 센다.
+  // 남은 숫자가 있을 만한 칸이 없으면 next가 null이다: 물어도 얻는 것이 없었으면(wasted) 의심스러운 칸(doubtful)부터 뺀다
   function plan(res) {
     const known = learned(res), missing = DIGITS.filter((d) => !known.has(d));
     const seen = new Map(), name = new Map(), passed = new Map(), often = new Map();
     const add = (map, k) => map.set(k, (map.get(k) || 0) + 1);
+    const spots = new Map();
     if (!state.fresh) for (const d of res.learned) seen.set(d, TWICE);
     for (const a of state.answers.values()) for (const d of new Set(a.count)) add(seen, d);
     for (const c of res.cells) {
       const a = state.answers.get(key(c));
-      for (const s of new Set(c.shapes)) add(often, s);
+      for (const s of c.shapes) spots.set(s, (spots.get(s) || new Set()).add(`${c.row}|${c.col}`));
       // 조각 수와 숫자 수가 다르면(글자가 닿음) 어느 조각이 무슨 숫자인지 몰라 물어본 것으로만 친다
       if (a) c.shapes.forEach((s, i) => { if (a.count.length === c.shapes.length) name.set(s, a.count[i]); else passed.set(s, GIVE_UP); });
       else if (state.skipped.has(key(c))) new Set(c.shapes).forEach((s) => add(passed, s));
     }
+    for (const [s, at] of spots) often.set(s, at.size);
     const id = (s) => name.get(s) || s;
+    // 숫자끼리 닿아 한 조각이 된 모양. 대개 아는 숫자들이라 나중에 묻는다
+    const wide = new Set(res.wide);
+    const lone = (s) => often.get(s) < 2 && !name.has(s) && !wide.has(s);
+    const doubtful = (c) => c.shapes.every(lone);       // 옆에 아는 숫자나 자주 나오는 모양이 있으면 숫자다
+    const guessed = new Set();      // guessed: 앞으로 물을 칸 수를 어림할 때, 새 숫자일 것으로 친 모양
+    let wasted = futile(res);
     const need = (s) => {
       const n = seen.get(id(s)) || 0;
       if (n) return n < TWICE ? 0.5 : 0;
-      return missing.length && (passed.get(s) || 0) < GIVE_UP ? 1 : 0;
+      if (missing.length <= guessed.size || wasted >= TRIES || (passed.get(s) || 0) >= (lone(s) ? 1 : GIVE_UP)) return 0;
+      return wide.has(s) ? 0.1 : 1;
     };
     const asked = new Set([...state.answers.keys(), ...state.skipped]);
     const pick = () => {
       let found = null, top = 0;
       for (const c of res.cells) {
-        if (asked.has(key(c))) continue;
+        if (asked.has(key(c)) || (wasted >= LONE_TRIES && doubtful(c))) continue;
         const useful = [...new Set(c.shapes)].filter(need);
         if (!useful.length) continue;
         const score = useful.reduce((n, s) => n + need(s), 0) + 0.1 * useful.reduce((n, s) => n + Math.min(often.get(s), 5), 0) / useful.length;
@@ -72,7 +97,11 @@
     for (let c = next; c && left < most; c = pick()) {
       left += 1;
       asked.add(key(c));
-      new Set(c.shapes.map(id)).forEach((k) => add(seen, k));
+      if (c.shapes.every((s) => need(s) < 0.5)) wasted += 1;
+      for (const k of new Set(c.shapes.map(id))) {
+        if (typeof k === "number" && !seen.has(k) && !wide.has(k)) guessed.add(k);      // 이름 없는 모양 하나를 남은 숫자 하나로 친다
+        add(seen, k);
+      }
     }
     return { next, left, missing };
   }

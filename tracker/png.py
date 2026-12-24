@@ -56,6 +56,18 @@ def read_png(path):
     return w, h, rows
 
 
+def png_size(path):
+    """PNG 머리(앞 24바이트)의 너비와 높이. 읽지 못하면 None."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+    except OSError:
+        return None
+    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    return struct.unpack(">II", head[16:24])
+
+
 def _rgba(line, w, ctype, plte, trns):
     if ctype == 6:
         return bytes(line)

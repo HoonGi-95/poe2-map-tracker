@@ -60,11 +60,11 @@
   const AREA_NAMES = { MapSampleA: "예시 맵 가", MapSampleB: "예시 맵 나", MapSampleC: "예시 맵 다" };   // 나머지는 이름을 모르는 맵
 
   // 묶음 계획. skip: 캡처를 깜빡해 뺀 판(순번), big: 큰 드롭이 있는 판, multi: 캡처가 둘인 판(다시 들어갔다 옴),
-  // unanalyzed: 아직 분석하지 않은 판, pending: 마지막 판이 끝났지만 아직 캡처 없음(열린 묶음),
+  // died: 죽어서 끝난 판, unanalyzed: 아직 분석하지 않은 판, pending: 마지막 판이 끝났지만 아직 캡처 없음(열린 묶음),
   // masters: 대가를 [대가, 판 수] 순서로(나머지 판은 모름)
   const PLAN = [
     { id: 1, start: "2026-12-05 20:10:00", runs: 10, tablets: true, unknownRate: 0.3 },
-    { id: 2, start: "2026-12-06 21:02:00", runs: 11, skip: [4], unknownRate: 0.2, deaths: [6] },
+    { id: 2, start: "2026-12-06 21:02:00", runs: 11, skip: [4], unknownRate: 0.2, deaths: [6], died: [4, 9] },
     { id: 3, start: "2026-12-07 19:45:00", runs: 10, big: [6], multi: [2], tablets: true, waystones: [1, 2, 3], unknownRate: 0.4, masters: [["doryani", 6], ["jado", 4]] },
     { id: 4, start: "2026-12-08 22:15:00", runs: 10, skip: [7], unknownRate: 0.1, masters: [["jado", 10]] },
     { id: 5, start: "2026-12-09 20:30:00", runs: 5, open: true, unanalyzed: [4], pending: true, unknownRate: 0.3, masters: [["hilda", 2]] },
@@ -164,7 +164,7 @@
           id: runId, batch_id: p.id, area: AREAS[Math.floor(r() * AREAS.length)],
           seed: Math.floor(r() * 4294967295), level: 79 + Math.floor(r() * 4),
           started_at: at, ended_at: addSeconds(at, seconds), seconds,
-          deaths: (p.deaths || []).includes(n) ? 1 : 0, status: "completed",
+          deaths: (p.deaths || []).includes(n) || (p.died || []).includes(n) ? 1 : 0, died: (p.died || []).includes(n), status: "completed",
           waystone: (p.waystones || []).includes(n) ? PLACEHOLDER_WAYSTONE : null, master: masters[n - 1] || null,
         };
         run.area_name = AREA_NAMES[run.area] || null;

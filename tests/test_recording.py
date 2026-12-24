@@ -157,45 +157,37 @@ class ClosedBatchesStayClosed(Base):
     def runs(self):
         return self.store.db.execute("SELECT id, batch_id, area, status FROM runs ORDER BY id").fetchall()
 
-    def test_died_run_is_dropped_when_recording_is_turned_off(self):
-        # 리뷰 #15(store.py:281) 재현: 기록 중에 죽어서 돌아온 판은 기록을 끄면 지운다(요구사항 2)
+    def died(self):
+        return [d for (d,) in self.store.db.execute("SELECT died FROM runs ORDER BY id")]
+
+    def test_died_run_is_captured_like_any_other(self):
+        # 사용자 결정 2026-12-25: 죽어서 끝난 판도 기록하고, 죽기 전까지 주운 것을 캡처할 수 있다
         from test_rewards import death
-        self.game.run("20:00:00", "20:05:00", "MapA", 1)
-        self.actions.capture()
         self.game.play(area("20:06:00", "MapY", 2), death("20:10:00"), area("20:10:05", "HideoutTwisted", 1))
-        self.assertEqual(self.runs()[-1], (2, 1, "MapY", "died"))
+        last = self.actions.status()["last_run"]
+        self.assertEqual((last["status"], last["died"]), ("completed", 1))
+        self.actions.capture()
+        self.assertEqual(self.actions.status()["runs"], 1)
         self.toggle("2026-12-09 20:11:00")
-        self.assertEqual(self.runs(), [(1, 1, "MapA", "completed")])
-        self.game.play(area("20:12:00", "MapZ", 3))                 # 기록 꺼짐: 아무것도 남지 않는다
-        self.game.play(area("20:13:00", "MapY", 2), area("20:20:00", "HideoutTwisted", 1))   # 이어 가지도 않는다
-        self.assertEqual(self.runs(), [(1, 1, "MapA", "completed")])
+        self.assertEqual((self.runs(), self.died()), ([(1, 1, "MapY", "completed")], [1]))
+        self.game.play(area("20:13:00", "MapY", 2), area("20:20:00", "HideoutTwisted", 1))   # 끈 뒤에는 이어 가지 않는다
+        self.assertEqual((self.runs(), self.died()), ([(1, 1, "MapY", "completed")], [1]))
 
-    def test_died_run_is_dropped_before_the_next_batch(self):
+    def test_uncaptured_died_run_is_kept_but_skipped(self):
         from test_rewards import death
         self.game.play(area("20:00:00", "MapY", 2), death("20:01:00"), area("20:01:05", "HideoutTwisted", 1))
-        self.toggle("2026-12-09 20:02:00")
-        self.toggle("2026-12-09 20:02:30")                          # 다음 묶음
-        self.game.play(area("20:03:00", "MapZ", 3))
-        self.assertEqual([r[2:] for r in self.runs()], [("MapZ", "active")])
-        self.assertEqual(self.runs()[0][1], 2)
+        self.game.play(area("20:02:00", "MapZ", 3), death("20:03:00"), area("20:03:05", "HideoutTwisted", 1))
+        self.assertEqual([r[2:] for r in self.runs()], [("MapY", "skipped"), ("MapZ", "completed")])
+        self.toggle("2026-12-09 20:04:00")
+        self.assertEqual(([r[3] for r in self.runs()], self.died()), (["skipped", "skipped"], [1, 1]))
 
-    def test_died_run_while_recording_is_still_dropped_by_the_next_map(self):
+    def test_restart_after_reentering_a_captured_died_run_keeps_the_mark(self):
         from test_rewards import death
         self.game.play(area("20:00:00", "MapY", 2), death("20:01:00"), area("20:01:05", "HideoutTwisted", 1))
-        self.game.play(area("20:02:00", "MapZ", 3))
-        self.assertEqual([r[2:] for r in self.runs()], [("MapZ", "active")])
-
-    def test_restart_drops_died_runs_outside_the_open_batch(self):
-        # 옛 기록: 닫힌 묶음에 남은 died 판은 켤 때 지운다. 열린 묶음의 died 판은 기록을 끌 때 지운다
-        from test_rewards import death
-        self.game.play(area("20:00:00", "MapY", 2), death("20:01:00"), area("20:01:05", "HideoutTwisted", 1))
-        self.store.db.execute("UPDATE batches SET closed_at='2026-12-09 20:02:00'")     # 옛 방식으로 닫힘
-        self.toggle("2026-12-09 20:03:00")
-        self.assertEqual(self.store.drop_lost_died(), 1)
-        self.assertEqual(self.runs(), [])
-        self.game.play(area("20:04:00", "MapX", 4), death("20:05:00"), area("20:05:05", "HideoutTwisted", 1))
-        self.assertEqual(self.store.drop_lost_died(), 0)                # 열린 묶음의 died 판은 이어질 수 있다
-        self.assertEqual([r[2:] for r in self.runs()], [("MapX", "died")])
+        self.actions.capture()
+        self.game.play(area("20:02:00", "MapY", 2))
+        self.store.abandon_unfinished()             # 맵 안에서 껐다 켬: 마지막 캡처 때로 되돌린다
+        self.assertEqual(([r[3] for r in self.runs()], self.died()), (["completed"], [1]))
 
     def test_reentering_while_recording_still_continues_the_run(self):
         # 경계는 '묶음이 열려 있는 동안'이다. 기록 중의 재입장은 같은 판을 이어 간다
@@ -208,7 +200,7 @@ class ClosedBatchesStayClosed(Base):
         self.game.play(area("20:00:00", "MapA", 1))
         self.store.db.execute("UPDATE batches SET closed_at='2026-12-09 20:05:00'")      # 끝과 같은 초에 끔
         self.game.play(area("20:05:00", "HideoutTwisted", 1))
-        self.assertEqual(self.row()[0], "completed")
+        self.assertEqual(self.row(), ("skipped", 300.0, "2026-12-09 20:05:00"))     # 끝은 적히고, 닫힌 묶음이라 캡처할 수 없다
 
     def test_restart_restores_a_captured_run_reentered_while_recording(self):
         # 기록 중에 끝내고 캡처한 뒤 같은 맵에 다시 들어간 채 꺼졌다: 버리지 않고 캡처 때의 끝으로 되돌린다

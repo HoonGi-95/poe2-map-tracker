@@ -14,7 +14,7 @@
   손 편집이 우선한다: 다시 분석해도(store.save_rewards) 손으로 고친 보상 줄과 손으로 지운 칸은 덮어쓰지 않고,
   로그를 다시 읽어도(store.update) 손으로 고친 판의 시간은 바꾸지 않는다.
 - 계산 규칙은 그대로다: 가격은 저장하지 않고 아이템과 개수만(요구사항 6), 보상은 시세 항목에 있는 아이템만(요구사항 5),
-  죽은 판은 기록하지 않는다(요구사항 2, 손으로 추가하는 판은 '완료' 판뿐), 분석 전 캡처가 있는 판은 합계에서 뺀다.
+  죽어서 끝난 판도 보통 판과 같고 사망 표시(runs.died)만 다르다(요구사항 2), 분석 전 캡처가 있는 판은 합계에서 뺀다.
 - 손으로 추가한 판은 캡처 이미지가 없다. 그 판의 보상을 담을 자리로 이미지 없는 캡처 행(source='manual', 분석한 것으로
   둠)을 하나 붙인다. 그래야 기존 계산(캡처가 있고 모두 분석한 완료 판만 센다)을 그대로 쓴다.
 - 모름 칸 몰아 정리(2026-12-11, 통계 화면의 [정리할 것]): 고른 여러 줄을 편집 하나로 고친다(rewards.item, rewards.count,
@@ -27,7 +27,7 @@ from datetime import datetime, timedelta
 
 from .runs import ACTIVE, COMPLETED
 from .masters import name_of
-from .store import AREA_NAME, SKIPPED, count_unknown, run_ident
+from .store import AREA_NAME, SKIPPED, count_unknown, rates_deaths, run_ident
 
 MANUAL, EDITED = "manual", "edited"
 TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2})?$")
@@ -37,7 +37,7 @@ MAX_TEXT = 4000
 MAX_NAME = 40       # 묶음 이름의 글자 수
 BLANKS = frozenset("\u115f\u1160\u3164\uffa0\u2800")     # 글자로 치지만 빈칸으로 보이는 것(한글 채움 문자, 빈 점자)
 # 편집 기록의 글(edits.summary)에 적힌 판 번호(DB). 보일 때 화면에서 쓰는 말로 바꾼다(Editor.readable)
-RUN_IN_SUMMARY = re.compile(r"^판 (\d+)(?:\((.*)\)(?=을 묶음 | 맵 안 시간 | 대가 )|(?=의 |에 ))")
+RUN_IN_SUMMARY = re.compile(r"^판 (\d+)(?:\((.*)\)(?=을 묶음 | 맵 안 시간 | 대가 | 사망 표시 )|(?=의 |에 ))")
 MAX_BULK = 2000     # 모름 칸 몰아 정리(rewards.*) 한 번에 고치는 줄 수. 요청 본문(64KB) 안에 들어가는 만큼
 
 
@@ -357,9 +357,10 @@ class Editor:
 
     # ---- 판
 
-    def run_add(self, bid, area, started_at, seconds):
+    def run_add(self, bid, area, started_at, seconds, died=False):
         """손으로 판을 추가한다(완료 판, 캡처 이미지 없음). 보상은 '보상 추가'로 넣는다."""
         b = self._closed_batch(bid)
+        died = self._died(died or False)
         area = str(area or "").strip()
         if not area or len(area) > 80:
             raise EditError("맵 이름을 넣으세요(80자까지).")
@@ -369,8 +370,9 @@ class Editor:
 
         def go():
             rid = self.db.execute(
-                "INSERT INTO runs (batch_id, area, seed, level, started_at, ended_at, seconds, deaths, status, source)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)", (b["id"], area, 0, 0, start, end, secs, 0, COMPLETED, MANUAL)).lastrowid
+                "INSERT INTO runs (batch_id, area, seed, level, started_at, ended_at, seconds, deaths, status, source, died, death_rated)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (b["id"], area, 0, 0, start, end, secs, 0, COMPLETED, MANUAL, died, rates_deaths(self.db, start))).lastrowid
             now = self.now()
             self.db.execute(
                 "INSERT INTO captures (run_id, run_ended_at, taken_at, image, grid, occupied, analyzed_at, unknown, source)"
@@ -430,6 +432,23 @@ class Editor:
         league = self._row("batches", r["batch_id"])["league"]
         return self._update("runs", r, {"seconds": float(secs)}, "run.seconds", league,
                             f"판 {r['id']}({self._map(r)}) 맵 안 시간 {r['seconds']:.0f}초 → {secs}초", [r["batch_id"]])
+
+    @staticmethod
+    def _died(value):
+        if not isinstance(value, bool):
+            raise EditError("사망 표시는 켜거나 끄는 것만 됩니다.")
+        return int(value)
+
+    def run_died(self, run_id, died):
+        """사망 표시를 켜거나 끈다(판정이 틀렸을 때, 사용자 결정 2026-12-25). 손으로 고친 판이 되어 --replay가 다시 바꾸지 않는다.
+        마지막 죽음 하나가 생기거나 없던 것이 되므로 죽은 횟수도 하나 바꾼다(지운 판이 '죽었다 살아 나온 판'으로 세어지지 않게)."""
+        r = self._run(run_id)
+        value = self._died(died)
+        if bool(r["died"]) == died:
+            raise EditError("이미 사망한 판입니다." if died else "사망 표시가 없는 판입니다.")
+        league = self._row("batches", r["batch_id"])["league"]
+        return self._update("runs", r, {"died": value, "deaths": max(0, r["deaths"] + (1 if died else -1))}, "run.died", league,
+                            f"판 {r['id']}({self._map(r)}) 사망 표시 {'켬' if died else '끔'}", [r["batch_id"]])
 
     # 아틀라스 대가(사용자 결정 2026-12-22: 판에 붙는다). source는 바꾸지 않는다: 사용자가 붙이는 구분이라
     # '수정됨'으로 보이지 않고, --replay가 그 판의 시간을 다시 계산하는 것도 막지 않는다(replay는 대가를 쓰지 않는다)

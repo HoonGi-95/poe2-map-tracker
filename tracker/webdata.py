@@ -20,17 +20,18 @@ import json
 import os
 import re
 import shutil
-import struct
 from urllib.parse import quote
 
 from .itemtext import tablet_label
+from .png import png_size
 from .pricing import PriceBasis
 from .runs import ACTIVE, COMPLETED
 from .statswindow import READ_ONLY_TITLE, TITLE
 from .store import AREA_NAME, SKIPPED, excluded_kinds, excluded_list
 
-SHOWN = (COMPLETED, SKIPPED, ACTIVE)     # 묶음 상세에 넣는 판. died, abandoned는 통계에 없다
-WEB_FILES = ("style.css", "api.js", "app.js", "options.css", "options-view.js", "unknown-view.js", "glyphs-view.js")
+SHOWN = (COMPLETED, SKIPPED, ACTIVE)     # 묶음 상세에 넣는 판. abandoned는 통계에 없다
+WEB_FILES = ("style.css", "api.js", "app.js", "options.css", "options-view.js", "unknown-view.js", "glyphs-view.js",
+             "regex-view.js", "deaths-view.js")
 # index.html에서 데이터를 부르는 줄의 자리. 개발용 web/index.html은 모의 데이터 줄(MOCK_SLOT)이고, 실행 파일에 넣는
 # index.html은 그 줄을 뺀 자리 표시(PACKED_SLOT, tools/build_exe.py가 바꿈. docs/distribution.md). 어느 쪽이든 바꿔 쓴다
 MOCK_SLOT = '<script src="mock-data.js"></script>'
@@ -102,18 +103,6 @@ def waystone_view(info):
             "summary": summary, "mods": _mod_texts(info)}
 
 
-def png_size(path):
-    """PNG 머리(앞 24바이트)의 너비와 높이. 읽지 못하면 None."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(24)
-    except OSError:
-        return None
-    if len(head) < 24 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
-        return None
-    return struct.unpack(">II", head[16:24])
-
-
 def image_grid(g):
     """captures.grid(화면 좌표)를 이미지 좌표로."""
     return {"x": g["x"] - g.get("left", 0), "y": g["y"] - g.get("top", 0), "pitch": g["pitch"],
@@ -132,6 +121,7 @@ class Builder:
     def __init__(self, db, basis=None, current_league="", min_unit_divine=0.0, captures_dir=None, image_base="",
                  editable=False):
         self.db = db
+        self.regexes = []                   # 정규식 목록(regexes.py). 읽기 전용 화면에 함께 싣는다
         self.editable = editable            # 편집 서버(editserver.py): 판 상세에 보상 줄(rewards)을 함께 싣는다
         self.basis = basis or PriceBasis()
         self.current = current_league or ""
@@ -167,7 +157,7 @@ class Builder:
     def _read(self, bid, run_ids=None):
         """묶음 하나의 판, 캡처, 보상, 서판 원문. run_ids: 그 묶음의 판 번호(순서대로). 없으면 찾는다."""
         cols = ("id", "batch_id", "area", "level", "seed", "started_at", "ended_at", "seconds", "deaths", "status",
-                "waystone", "waystone_info", "source", "master")
+                "waystone", "waystone_info", "source", "master", "died")
         if run_ids is None:
             run_ids = [rid for (rid,) in self.db.execute(
                 "SELECT id FROM runs WHERE batch_id=? AND status IN (?, ?, ?) ORDER BY started_at, id", (bid, *SHOWN))]
@@ -187,7 +177,7 @@ class Builder:
                 caps.setdefault(row[0], []).append(dict(zip(("id", "taken_at", "image", "grid", "analyzed_at",
                                                              "unknown", "source", "excluded"), row[1:])))
         cap_ids = sorted(c["id"] for cs in caps.values() for c in cs)
-        cols = ("id", "capture_id", "row", "col", "item_id", "category", "name", "count", "guess", "source")
+        cols = ("id", "capture_id", "row", "col", "item_id", "category", "name", "count", "guess", "source", "rows", "cols")
         for chunk in _chunks(cap_ids):
             for row in self.db.execute(
                     f"SELECT {', '.join(cols)} FROM rewards WHERE capture_id IN ({', '.join('?' * len(chunk))})"
@@ -199,6 +189,11 @@ class Builder:
         return runs, caps, rewards, tablets
 
     # ---- 계산
+
+    def use_basis(self, basis):
+        self.basis = basis
+        self._prices.clear()
+        self._priced.clear()
 
     def prices(self, league):
         if league not in self._prices:
@@ -260,6 +255,7 @@ class Builder:
             "area_name": run.get("area_name"),      # 게임이 로그에 적은 맵 이름. None이면 아직 모름(지역 ID를 보인다)
             "level": run["level"], "seed": run["seed"], "started_at": run["started_at"],
             "ended_at": run["ended_at"], "seconds": run["seconds"], "deaths": run["deaths"], "status": status,
+            "died": bool(run.get("died")) and status != ACTIVE,     # 죽어서 끝난 판(맵 안이면 아직 모른다)
             "captures": len(shots), "last_capture_at": max((c["taken_at"] for c in shots), default=None),
             "analyzed": bool(caps) and all(c["analyzed_at"] is not None for c in caps),
             "unknown_cells": sum(c["unknown"] or 0 for c in caps),
@@ -294,7 +290,8 @@ class Builder:
             "id": batch["id"], "name": batch.get("name"), "league": batch["league"], "started_at": batch["started_at"],
             "closed_at": batch["closed_at"], "source": batch.get("source"),
             "status": "open" if batch["closed_at"] is None else "unanalyzed" if unanalyzed else "done",
-            "run_count": len(counted), "skipped_count": sum(1 for r in runs if r["status"] == SKIPPED),
+            "run_count": len(counted), "died_count": sum(1 for r in counted if r["died"]),     # 합계에 든 판 가운데 사망한 판
+            "skipped_count": sum(1 for r in runs if r["status"] == SKIPPED),
             "seconds": seconds, "divine": divine, "chaos": chaos,
             "divine_per_hour": per_hour(divine), "chaos_per_hour": per_hour(chaos),
             "unknown_cells": sum(r["unknown_cells"] for r in counted),
@@ -343,7 +340,7 @@ class Builder:
         for s, run_caps, run_rewards in details:
             unknown = [{"id": w["id"], "capture_id": w["capture_id"], "row": w["row"], "col": w["col"],
                         "kind": "item" if w["item_id"] is None else "count", "name": w["name"],
-                        "guess": w["guess"], "count": w["count"]}
+                        "guess": w["guess"], "count": w["count"], "rows": w["rows"] or 1, "cols": w["cols"] or 1}
                        for w in run_rewards if w["item_id"] is None or w["count"] is None]
             resp = {"league": name, "prices": prices, "masters": self.masters, "run": s,
                     "captures": [self.capture_view(c) for c in run_caps if not c.get("source")],
@@ -352,7 +349,8 @@ class Builder:
                                  for c in run_caps for row, col, kind, rows, cols in excluded_list(c.get("excluded"))]}
             if self.editable:       # 편집 화면: 보상 줄 하나하나(고치고 지울 단위)
                 resp["rewards"] = [{k: w[k] for k in ("id", "capture_id", "row", "col", "item_id", "category", "name",
-                                                       "count", "guess", "source")} for w in run_rewards]
+                                                       "count", "guess", "source")}
+                                   | {"rows": w["rows"] or 1, "cols": w["cols"] or 1} for w in run_rewards]
             run_resps[str(s["id"])] = resp
         return summary, batch_resp, run_resps
 
@@ -423,7 +421,8 @@ def write_site(out_dir, web_dir, builder, generated_at):
         del batch_resp, run_resps           # 다음 묶음 전에 버린다
     write_options(out_dir, builder, generated_at)
     write_unknown(out_dir, builder, generated_at)
-    data = dict(builder.index(lists, run_batch), generated_at=generated_at)
+    write_deaths(out_dir, builder, generated_at)
+    data = dict(builder.index(lists, run_batch), generated_at=generated_at, regexes=builder.regexes)
     _write(os.path.join(out_dir, "data.js"),
            "/* python -m tracker stats가 만든 파일. 고치지 마세요(다음 stats 때 다시 만듭니다). */\n"
            f"window.TRACKER_DATA = {_json(data)};\n")
@@ -449,6 +448,13 @@ def options_file(db, basis, min_unit, prices, generated_at, masters=()):
                for name, rep in options_report.build(db, basis, min_unit).items()}
     return {"generated_at": generated_at, "settings": options_report.settings(), "masters": list(masters),
             "leagues": leagues}
+
+
+def write_deaths(out_dir, builder, generated_at):
+    """리그별 사망한 판(deaths_report)을 deaths.js(window.TRACKER_DEATHS)로 쓴다. 화면이 그 탭을 열 때만 읽는다."""
+    from . import deaths_report
+    body = _json({"generated_at": generated_at, "masters": builder.masters, "leagues": deaths_report.build(builder.db)})
+    _write(os.path.join(out_dir, "deaths.js"), f"window.TRACKER_DEATHS = {body};\n")
 
 
 def write_unknown(out_dir, builder, generated_at, log=None):

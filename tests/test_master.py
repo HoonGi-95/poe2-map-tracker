@@ -98,8 +98,8 @@ class Choosing(ActionsBase):
         self.actions.set_master("jado")
         self.assertEqual(run_masters(self.store), ["hilda", "jado"])
 
-    def test_died_or_closed_runs_are_not_running(self):
-        for status in ("died", "abandoned", "skipped"):
+    def test_ended_or_closed_runs_are_not_running(self):
+        for status in ("completed", "abandoned", "skipped"):
             self.add_run(status, None)
             self.assertIsNone(self.store.active_run())
         self.add_run("active", None, 20)

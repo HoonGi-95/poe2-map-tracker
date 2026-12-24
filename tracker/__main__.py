@@ -22,7 +22,7 @@ from datetime import datetime
 from . import datastate, masters, paths
 from .mapnames import NameReader
 from .parser import AreaEvent, LogParser, SceneEvent
-from .runs import RunTracker, COMPLETED, DIED, ACTIVE, ABANDONED
+from .runs import RunTracker, COMPLETED, ACTIVE, ABANDONED
 from .store import Store
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))     # 프로그램 폴더(config.json, web/, assets/)
@@ -235,7 +235,7 @@ class LogFollower:
         self.changed = False
         self.tracker = RunTracker(
             cfg["map_area_prefixes"], cfg["home_area_prefixes"],
-            cfg["death_window_seconds"], self.on_change, self.on_new, self.on_discard,
+            cfg["death_window_seconds"], self.on_change, self.on_new,
             cfg.get("excluded_area_prefixes", ()),
         )
         self.parser = LogParser(cfg["death_patterns"], cfg.get("character_name"))
@@ -358,22 +358,14 @@ class LogFollower:
         self.store.update(run)
         if run.id is None:      # 기록을 끈 뒤의 이벤트라 떼어 냄
             return
-        if run.status == COMPLETED:
+        if run.status == COMPLETED and run.died:
+            print(f"[사망] {self.label(run.area)} · {fmt(run.seconds)} · 주운 것이 있으면 캡처 키로 기록. 같은 맵에 다시 들어가면 이어집니다")
+        elif run.status == COMPLETED:
             print(f"[완료] {self.label(run.area)} · {fmt(run.seconds)} · 사망 {run.deaths}회 · 보상은 캡처 키로 기록")
-        elif run.status == DIED:
-            print(f"[사망 복귀] {self.label(run.area)} · 같은 맵에 다시 들어가면 이어서 기록, 다른 맵을 시작하면 기록에서 지움")
         elif run.status == ABANDONED:
             print(f"[중단] {self.label(run.area)} · 통계 제외")
         elif run.status == ACTIVE and run.seconds > 0:
             print(f"[재입장] {self.label(run.area)} · 누적 {fmt(run.seconds)}")
-
-    def on_discard(self, run):
-        if run.id is None:
-            return
-        self.changed = True
-        self.store.delete(run)
-        if run.id is not None:
-            print(f"[맵 잃음] {self.label(run.area)} · 죽어서 잃은 판이라 기록하지 않습니다")
 
     def run(self, publish=None):
         """로그를 계속 따라간다. publish(): 판이나 맵 안인지가 바뀌었을 때 부른다(읽은 묶음마다 많아야 한 번)."""
@@ -533,9 +525,6 @@ def _watch(cfg, replay, image, overlay, inst):
         lost = store.abandon_unfinished()
         if lost:
             print(f"  프로그램이 꺼질 때 맵 안이던 판 {lost}개는 끝을 알 수 없어 통계에서 뺐습니다.")
-    dropped = store.drop_lost_died()    # 닫힌 묶음에 남은 '죽어서 돌아온 판'(옛 기록): 더 이어질 수 없다
-    if dropped:
-        print(f"  닫힌 묶음에 남아 있던 죽어서 잃은 판 {dropped}개를 기록에서 지웠습니다.")
     bid = store.open_batch()
     choices = masters.choices(cfg)
     master_text = masters.name_of(choices, masters.current(store, choices), masters.UNSET)
@@ -685,6 +674,15 @@ def watch_with_overlay(cfg, follower, image, recording, since, in_map, on_front,
     commands["glyphs"] = lambda: menu("glyphs")     # [숫자 알려 주기]: 숫자를 익히지 않아 값을 못 낼 때만 보인다
     commands["grid"] = lambda: pick_cells()     # [보상 칸 정하기], 아래 pick_cells
     commands["app_update"] = lambda agreed: ctx["updater"].click("overlay", agreed)     # 새 버전이 있을 때만 보인다
+
+    def copy_regex(text):       # 메인 스레드, 누른 그 한 번에 쓰기 한 번
+        from .clipboard import write_text
+        write_text(text, view.hwnd)
+
+    def read_regexes():         # [정규식]을 펼칠 때 한 번
+        from .regexes import read
+        return read(paths.path("regexes"))
+    commands.update(regexes=read_regexes, copy_regex=copy_regex)
 
     def quit_watch(why="[끝내기] 오버레이에서 [끝내기]를 눌러 끝냅니다."):
         # Ctrl+C와 같은 길: 메인 루프를 멈추면 아래 finally가 단축키(도우미 포함)를 정리한다
@@ -1117,6 +1115,21 @@ def recheck_captures(cfg, store):
     recheck_icons(cfg, store)       # 먼저: 경로석·서판·주얼로 알아본 칸은 장비의 칸으로 보지 않는다
     if large_items(cfg) is not None:
         recheck_large(store, image_dir(), large_items(cfg))
+        recheck_multi_items(cfg, store)
+
+
+def recheck_multi_items(cfg, store):
+    """장비로 뺐던 덩어리 가운데 여러 칸짜리 시세 아이템을 한 번 찾는다(analysis.recheck_multi). 아이콘을 아직 받지 않았으면 하지 않는다."""
+    from .analysis import recheck_multi
+    from .gamedata import GameData
+    from .inventory import large_items, load_multi
+    from .multicell import KIND
+
+    if not datastate.ready(paths.path("gamedata")) or not store.unjudged((KIND,)):
+        return
+    data = GameData(paths.path("gamedata"))
+    recheck_multi(store, image_dir(), large_items(cfg), load_multi(cfg, data), data.names_by_icon(),
+                  empty_below=cfg["match"]["empty_below"])
 
 
 def recheck_icons(cfg, store):
@@ -1281,6 +1294,11 @@ def stats(cfg, open_browser=True, reanalyze=False, read_only=False):
     builder.masters = masters.choices(cfg)
     from . import marks_files
     builder.marks = marks_files.status(store.db, cfg, ROOT)     # 글자 기준 모양이 없으면 화면 위에 안내
+    from . import regexes
+    try:
+        builder.regexes = regexes.read(paths.path("regexes"))
+    except regexes.RegexError as err:       # 통계는 그대로 보인다. 편집 화면의 [정규식]이 까닭을 보인다
+        print(err)
     path = webdata.write_site(out_dir, os.path.join(ROOT, "web"), builder, now_text())
     print(f"통계 파일: {path}")
     icons = datastate.icon_failures_text(paths.path("gamedata"))
@@ -1381,19 +1399,15 @@ def edit_server(cfg, foreground=False, view=""):
     from .actions import now_text
     from .edits import Editor
     from .gamedata import GameData
-    from .pricing import current_prices
+    from .pricing import ReceivedPrices
 
     store = Store(db_path(), cfg["league"])
     data = GameData(paths.path("gamedata"))
-    def cached_basis():
-        needed = {league or cfg["league"]: cats for league, cats in store.reward_categories().items()}
-        found = current_prices(needed, data.cached_price_table, data.cached_price_table)
-        found.stale.clear()
-        return found
-
-    basis = cached_basis()      # stats가 방금 받은(또는 받지 못한) 그 시세다. 받지 못한 분류는 missing에 남는다
+    # stats가 방금 받은(또는 받지 못한) 그 시세다. 받지 못한 분류는 missing에 남는다
+    received = ReceivedPrices(
+        lambda: {league or cfg["league"]: cats for league, cats in store.reward_categories().items()}, data)
     minimum = cfg.get("min_unit_divine", 0) or 0
-    builder = editserver.Builder(store.db, basis, cfg["league"], minimum, image_dir(), "", editable=True)
+    builder = editserver.Builder(store.db, None, cfg["league"], minimum, image_dir(), "", editable=True)
     builder.masters = masters.choices(cfg)
     labels = cfg["item_text"]
     editor = Editor(store.db, now_text, items=data.items,
@@ -1408,12 +1422,13 @@ def edit_server(cfg, foreground=False, view=""):
 
     from .marks_learn import Desk
     from .learnwork import Work
+    from .regexes import Book
     desk = Desk(store.db, cfg, ROOT, image_dir(), now_text, builder.capture_view, log, Work(ROOT, log=log))
-    desk.cached_basis = cached_basis
-    server = editserver.Server(editserver.Site(store.db, builder, now_text(), marks=desk), editor,
+    server = editserver.Server(editserver.Site(store.db, builder, now_text(), marks=desk, received=received), editor,
                                os.path.join(ROOT, "web"), image_dir(), log=log,
                                port=edit_server_info().get("port"), view=view,
-                               window_open=lambda: statswindow.find_window(statswindow.TITLE))
+                               window_open=lambda: statswindow.find_window(statswindow.TITLE),
+                               regexes=Book(paths.path("regexes")))
     info_path = os.path.join(logs, "stats-server.json")
     with open(info_path, "w", encoding="utf-8") as f:
         json.dump({"port": server.port, "token": server.token, "pid": os.getpid()}, f)

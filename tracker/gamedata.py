@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 
 from . import datastate, vision
-from .png import encode_png, read_png
+from .png import encode_png, png_size, read_png
 
 
 PNG_END = bytes.fromhex("0000000049454e44ae426082")     # PNG의 마지막 12바이트(IEND)
@@ -155,6 +155,10 @@ def fetch_leagues(cfg):
     return [league["id"] for league in json.loads(data)]
 
 
+
+_multi_icons = {}       # GameData.multi_icons가 읽은 것 하나
+
+
 class GameData:
     def __init__(self, root):
         self.root = root
@@ -188,6 +192,23 @@ class GameData:
             if item["icon"]:
                 by_icon.setdefault(item["icon"], []).append(item)
         return by_icon
+
+    def multi_icons(self, unit=64):
+        """여러 칸짜리 시세 아이콘 {아이콘 키: (열, 행)}(multicell.cells_of_icon). 받아 둔 파일의 머리만 읽는다.
+        파일이 수백 개라 프로세스에서 한 번만 읽고 기억한다(아이콘 폴더나 이름표가 바뀌면 다시)."""
+        from .multicell import cells_of_icon
+        stamp = (self.icon_dir, unit, *(os.stat(p).st_mtime_ns if os.path.exists(p) else None for p in (self.icon_dir, self.items_path)))
+        if stamp in _multi_icons:
+            return dict(_multi_icons[stamp])
+        out = {}
+        for key in self.names_by_icon():
+            size = png_size(self.icon_path(key))
+            cells = size and cells_of_icon(size, unit)
+            if cells:
+                out[key] = cells
+        _multi_icons.clear()
+        _multi_icons[stamp] = out
+        return dict(out)
 
     def excluded(self):
         """보상에서 뺄 아이콘 {아이콘 키: {"kind", "ko", "en"}}. 아직 받지 않았으면 빈 것(빼지 않는다).
@@ -229,6 +250,13 @@ class GameData:
 
     def _price_name(self, league, category):
         return datastate.price_name(league, category), datastate.price_path(self.root, league, category)
+
+    def price_file_time(self, league, category):
+        """받아 둔 시세 파일의 수정 시각(ns). 없으면 None."""
+        try:
+            return os.stat(self._price_name(league, category)[1]).st_mtime_ns
+        except OSError:
+            return None
 
     def cached_price_table(self, league, category):
         """요청 없이 받아 둔 시세표와 그 파일을 받은(또는 바뀌지 않았음을 확인한) 시각. 없으면 None."""

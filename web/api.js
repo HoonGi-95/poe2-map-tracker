@@ -101,7 +101,9 @@
     run: (id) => get(`/api/runs/${encodeURIComponent(id)}`),
     options: (league) => get("/api/options", { league }),
     unknown: (league) => get("/api/unknown", { league }),
+    deaths: (league) => get("/api/deaths", { league }),
     marks: () => get("/api/marks"),
+    regexes: () => get("/api/regexes"),
   };
   const editing = API_MODE !== "http" ? null : Object.freeze({
     /** 편집 하나. op와 값은 docs/web-api.md "편집". {edit(되돌리기 번호), message, batches} */
@@ -127,6 +129,8 @@
     /** 숫자 알려 주기: 물어볼 칸(캡처를 읽어 찾는다, 처음 몇 초), 익히기(되물을 칸이 없으면 저장하고 계산을 띄운다), 계산 진행, 지우기 */
     marksCells: (cell) => get("/api/marks/cells", { cell }),
     marksMake: (cell, answers, fresh) => post("/api/marks/make", { cell, answers, fresh }),
+    /** 정규식 목록 고치기: {op: add | lines | update | delete | move, ...} -> {items, message} */
+    regex: (body) => post("/api/regexes", body),
     marksWork: () => get("/api/marks/work"),
     marksDelete: (cell) => post("/api/marks/delete", { cell }),
     marksWithout: (cell, on) => post("/api/marks/without", { cell, on }),   // '모양 없이 분석' 켜고 끄기
@@ -169,6 +173,17 @@
   // 모름 칸 몰아 보기 응답(docs/web-api.md "모름 칸 몰아 보기"). 그 리그의 기록이 없으면 빈 응답
   function emptyUnknown(league) {
     return { league, cells: 0, groups: [], locked: 0, locked_batches: [], batch_names: {}, no_image: 0, captures: {}, settings: {} };
+  }
+
+  // 사망한 판 응답(docs/web-api.md "사망한 판"). 그 리그의 기록이 없으면 빈 응답
+  function emptyDeaths(league) {
+    const none = { runs: 0, died: 0, revived: 0, rate: null, few: true };
+    return { league, min_runs: 10, old_runs: 0, all: none, waystone: none, no_waystone: none, options: [], deaths: [] };
+  }
+
+  function deathsResponse(file, league) {
+    const own = Object.prototype.hasOwnProperty.call(file.leagues, league);
+    return JSON.parse(JSON.stringify(Object.assign({ generated_at: file.generated_at, masters: file.masters || [] }, own ? file.leagues[league] : emptyDeaths(league))));
   }
 
   function unknownResponse(file, league) {
@@ -232,12 +247,17 @@
         const file = await loadScript("options.js", () => window.TRACKER_OPTIONS);
         return optionsResponse(file, league, data.empty_prices);
       },
+      deaths: async (league) => {
+        if (league === undefined || league === null) league = data.leagues.current;
+        return deathsResponse(await loadScript("deaths.js", () => window.TRACKER_DEATHS, "사망한 판 파일"), league);
+      },
       unknown: async (league) => {
         if (league === undefined || league === null) league = data.leagues.current;
         return unknownResponse(await loadScript("unknown.js", () => window.TRACKER_UNKNOWN, "알아보지 못한 칸 파일"), league);
       },
       // 글자 모양의 상태: stats가 화면을 만든 때의 것(data.js). 만들기는 편집 서버에서만
       marks: async () => copy(data.leagues.marks || null),
+      regexes: async () => ({ items: copy(data.regexes || []) }),
     };
   }
 
@@ -362,7 +382,7 @@
       }
       return {
         id: run.id, batch_id: run.batch_id, number, area: run.area, area_name: run.area_name || null, level: run.level, seed: run.seed,
-        started_at: run.started_at, ended_at: run.ended_at, seconds: run.seconds, deaths: run.deaths,
+        started_at: run.started_at, ended_at: run.ended_at, seconds: run.seconds, deaths: run.deaths, died: !!run.died && status !== "active",
         status, captures: caps.length,
         last_capture_at: caps.length ? caps.map((c) => c.taken_at).sort().pop() : null,
         analyzed: caps.length > 0 && caps.every((c) => c.analyzed_at !== null),
@@ -419,7 +439,7 @@
       return {
         id: batch.id, name: batch.name || null, league: batch.league, started_at: batch.started_at, closed_at: batch.closed_at,
         status: batch.closed_at === null ? "open" : unanalyzed ? "unanalyzed" : "done",
-        run_count: counted.length,
+        run_count: counted.length, died_count: counted.filter((r) => r.died).length,
         skipped_count: runs.filter((r) => r.status === "skipped").length,
         seconds, divine, chaos,
         divine_per_hour: perHour(divine, seconds), chaos_per_hour: perHour(chaos, seconds),
@@ -478,7 +498,7 @@
           for (const w of (rewardsByCap.get(c.id) || [])) {
             if (w.item_id === null || w.count === null) {
               unknown.push({
-                id: w.id, capture_id: c.id, row: w.row, col: w.col,
+                id: w.id, capture_id: c.id, row: w.row, col: w.col, rows: w.rows || 1, cols: w.cols || 1,
                 kind: w.item_id === null ? "item" : "count", name: w.name, guess: w.guess, count: w.count,
               });
             }
@@ -501,6 +521,21 @@
           unknown,
           excluded: caps.flatMap((c) => (c.excluded || []).map((x) => Object.assign({ capture_id: c.id, rows: 1, cols: 1 }, x))),
         };
+      },
+      // 사망한 판(모의): 모의 기록의 경로석에는 해석 결과가 없어 옵션별 표는 비어 있다. 실제 계산은 tracker/deaths_report.py
+      deaths(league) {
+        if (league === undefined || league === null) league = src.current;
+        const out = Object.assign(emptyDeaths(league), { masters: src.masters });
+        const runs = [];
+        for (const b of db.batches.filter((x) => leagueName(x) === league)) {
+          for (const r of batchRuns(b)) if (r.status !== "active") runs.push([b, r]);
+        }
+        const died = runs.filter(([, r]) => r.died);
+        out.all = out.no_waystone = { runs: runs.length, died: died.length, revived: runs.filter(([, r]) => !r.died && r.deaths > 0).length, rate: runs.length ? died.length / runs.length : null, few: runs.length < out.min_runs };
+        out.deaths = died.map(([b, r]) => ({ id: r.id, batch_id: b.id, batch_name: b.name || null, batch_open: b.closed_at === null, number: r.number,
+          area: r.area, area_name: r.area_name, level: r.level, started_at: r.started_at, ended_at: r.ended_at, seconds: r.seconds, master: r.master,
+          source: null, waystone_info: r.waystone_info, old: false, state: r.status === "completed" ? (r.analyzed ? "counted" : "unanalyzed") : r.status, tablets: [] })).reverse();
+        return out;
       },
       // 모름 칸 몰아 보기(모의): 그림 서명이 없으므로 아이템을 모르는 칸은 1순위 후보 글로, 개수만 모르는 칸은 아이템으로 묶는다.
       // 실제 묶기(그림 비교)는 tracker/unknown_cells.py가 한다
@@ -539,7 +574,7 @@
                   item_id: w.item_id, batches: 0, cells: [], _batches: new Set() });
               }
               const g = groups.get(key);
-              g.cells.push({ id: w.id, capture_id: c.id, row: w.row, col: w.col, batch_id: run.batch_id, run_id: run.id,
+              g.cells.push({ id: w.id, capture_id: c.id, row: w.row, col: w.col, rows: w.rows || 1, cols: w.cols || 1, batch_id: run.batch_id, run_id: run.id,
                 run: numbers.get(run.id) || null, count: w.count, guess: w.guess, image: true, distance: g.cells.length ? null : 0 });
               g._batches.add(run.batch_id);
             }
@@ -583,7 +618,9 @@
     return {
       leagues: wrap(impl.leagues), batches: wrap(impl.batches), batch: wrap(impl.batch), run: wrap(impl.run), options,
       unknown: wrap(impl.unknown),
+      deaths: wrap(impl.deaths),
       marks: wrap(() => null),      // 모의 데이터에는 글자 모양 상태가 없다
+      regexes: wrap(() => ({ items: [{ id: 1, kind: "tablet", name: "모의 정규식 가", text: "\"가가|나나\"" }, { id: 2, kind: "waystone", name: "모의 정규식 나", text: "다다.*[0-9]" }] })),
     };
   }
 
@@ -646,7 +683,11 @@
     options: (league) => impl.options(league),
     /** 리그의 모름 칸 몰아 보기: 같아 보이는 칸끼리 묶은 모름 칸. league를 빼면 지금 설정된 리그 */
     unknown: (league) => impl.unknown(league),
+    /** 사망한 판과 경로석 옵션별 사망률 */
+    deaths: (league) => impl.deaths(league),
     /** 글자 기준 모양의 상태(칸 크기마다 있는지, 미룬 캡처 수). 없으면 null */
     marks: () => impl.marks(),
+    /** 게임 검색창에 붙여 넣을 정규식 {items: [{id, kind, name, text}]}. 리그와 상관없다 */
+    regexes: () => impl.regexes(),
   });
 })();

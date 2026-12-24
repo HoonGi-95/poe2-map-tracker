@@ -11,13 +11,15 @@
 """
 OUTLINE = 0.3       # 테두리가 이 비율 이상이면 글자일 수 있는 덩어리(실제 53px 글자는 0.47~0.91)
 OUTLINE_SURE = 0.6  # 등급 글자로 읽으려면 이 이상
+CRISP = 0.55        # 또렷한 픽셀만 볼 때(marks.CRISP_*) 글자로 볼 테두리 비율. 실제 1080p 캡처에서 글자는 0.73~1.0, 아이콘 조각은 0.38 아래
+CRISP_TRACE = 0.4   # 또렷한 픽셀만 볼 때 글자가 '없다'고 하려면 테두리 비율이 이보다 낮은 덩어리뿐이어야 한다
 LOW = 0.5           # 글자 높이의 이 배보다 낮은 덩어리는 글자로 보지 않는다
 TRACE = 0.15        # 글자가 '없다'고 하려면 테두리 비율이 이보다 낮은 덩어리뿐이어야 한다(작은 글자는 테두리가 끊겨 보인다)
 CRUMBS = 0.07       # 끊긴 글자: 테두리 있는 덩어리들의 획을 모아 글자 높이 제곱의 이 배 이상이면 글자가 있을 수 있다(실제 글자는 0.15~0.31)
 
 
-def components(ink):
-    """8방향으로 이어진 획 덩어리들."""
+def components(ink, corners=True):
+    """8방향으로 이어진 획 덩어리들. corners가 False면 4방향(또렷한 픽셀만 볼 때: 테두리의 모서리 너머 아이콘과 이어지지 않는다)."""
     out, seen = [], set()
     for p in sorted(ink):
         if p in seen:
@@ -28,6 +30,8 @@ def components(ink):
             x, y = stack.pop()
             for dx in (-1, 0, 1):
                 for dy in (-1, 0, 1):
+                    if not corners and dx and dy:
+                        continue
                     q = (x + dx, y + dy)
                     if q in ink and q not in seen:
                         seen.add(q)
@@ -62,12 +66,22 @@ def letters(comps, ink, dark, w, h, height):
     return sorted(out, key=lambda t: t[0])
 
 
-def anything(comps, ink, dark, w, h, height, lo, hi):
+def crisp(ink, dark, w, h, height):
+    """또렷한 픽셀만의 획·테두리에 온전한 글자(닿은 글자들일 수도 있다)가 하나라도 있는지. 있으면 이 화면의 글자는 또렷한 픽셀만으로 가려진다."""
+    for c in components(ink, False) + components(ink):      # 획이 모서리로만 이어진 글자(3 등)는 8방향으로 봐야 온전하다
+        x0, y0, x1, y1 = box(c)
+        if (0.75 * height <= y1 - y0 + 1 <= 1.25 * height and x1 - x0 + 1 <= height * 4 and len(c) >= 0.12 * height ** 2
+                and x0 > 0 and y0 > 0 and x1 < w - 1 and y1 < h - 1 and outline(ink, dark, w, h, c) >= CRISP):
+            return True
+    return False
+
+
+def anything(comps, ink, dark, w, h, height, lo, hi, trace=TRACE):
     """x가 lo~hi인 자리에 걸친 덩어리들 가운데 글자일 수 있는 것이 있는지. 획이 끊겨 조각난 글자도 있다고 본다."""
     crumbs = 0
     for c in comps:
         b = box(c)
-        if b[2] < lo or b[0] > hi or outline(ink, dark, w, h, c) < TRACE:
+        if b[2] < lo or b[0] > hi or outline(ink, dark, w, h, c) < trace:
             continue
         crumbs += len(c)
         if b[3] - b[1] + 1 >= height * LOW or crumbs >= CRUMBS * height ** 2:
@@ -125,15 +139,15 @@ def _roman_letter(pixels, b, rate):
     return None
 
 
-def roman(ink, dark, w, h, height, right, scale):
+def roman(ink, dark, w, h, height, right, scale, trace=TRACE):
     """등급 표시를 읽는다. '' 표시 없음, "II"·"XVII" 같은 글, 확실하지 않으면 None.
     height: 글자 획의 높이, right: 끝 글자의 오른쪽 끝(테두리 포함)이 놓일 수 있는 범위(영역 기준 x), scale: 53px 대비 크기."""
     slack, gap, look = max(1, round(2 * scale)), max(1, round(3 * scale)), max(1, round(7 * scale))
-    comps = components(ink)
+    comps = components(ink, trace != CRISP_TRACE)     # 또렷한 픽셀만 볼 때는 모서리로만 닿은 밝은 그림을 글자에 붙이지 않는다
     seen = letters(comps, ink, dark, w, h, height)
     last = next((i for i in range(len(seen) - 1, -1, -1) if right[0] - slack <= seen[i][0][2] + 2 <= right[1] + slack), None)
     if last is None:
-        return None if anything(comps, ink, dark, w, h, height, right[0] - height * 0.8, right[1] + slack) else ""
+        return None if anything(comps, ink, dark, w, h, height, right[0] - height * 0.8, right[1] + slack, trace) else ""
     if last + 1 < len(seen):        # 끝 글자보다 오른쪽에 또 있다
         return None
     text, prev, used = "", None, []
@@ -149,6 +163,6 @@ def roman(ink, dark, w, h, height, right, scale):
         text, prev = letter + text, b
         used.append(pixels)
     rest = [c for c in comps if c not in used]
-    if anything(rest, ink, dark, w, h, height, prev[0] - look, w):      # 읽은 글자 옆에 조각난 글자가 남았을 수 있다
+    if anything(rest, ink, dark, w, h, height, prev[0] - look, w, trace):      # 읽은 글자 옆에 조각난 글자가 남았을 수 있다
         return None
     return text

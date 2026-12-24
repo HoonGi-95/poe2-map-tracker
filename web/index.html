@@ -16,21 +16,19 @@
 <header class="top">
   <div class="top-row">
     <h1 class="brand"><a href="#/">맵 런 통계</a></h1>
-    <!-- 목적별 메뉴 넷. data-slot이 있는 자리는 window.TrackerViews에 등록된 화면이 있을 때 보인다(app.js 머리 참고) -->
+    <!-- 목적별 메뉴. data-slot이 있는 자리는 window.TrackerViews에 등록된 화면이 있을 때 보인다(app.js 머리 참고) -->
     <nav id="tabs" class="tabs" aria-label="메뉴">
       <ul>
         <li><a href="#/" data-view="home">요약</a></li>
         <li><a href="#/records" data-view="records">기록</a></li>
         <li data-slot="options" hidden><a href="#/options" data-view="options">옵션 비교</a></li>
+        <li data-slot="deaths" hidden><a href="#/deaths" data-view="deaths">사망</a></li>
+        <li data-slot="regex" hidden><a href="#/regex" data-view="regex">정규식</a></li>
         <li><a href="#/todo" data-view="todo">정리할 것<span class="badge" role="img" hidden></span></a></li>
       </ul>
     </nav>
     <div class="side">
       <div id="basis" class="basis" role="status" aria-live="polite"></div>
-      <div class="league">
-        <label for="league" class="sr">리그</label>
-        <select id="league" disabled><option>불러오는 중</option></select>
-      </div>
       <!-- 편집 서버로 열었을 때만 보인다(edit.js) -->
       <button type="button" id="refresh" class="btn btn-small" hidden title="지금까지의 기록을 다시 읽습니다. 새 시세는 은신처에서 [통계]를 누를 때만 받습니다">새로 고침</button>
     </div>
@@ -38,6 +36,8 @@
 </header>
 <!-- 숫자를 익히지 않아 캡처 분석을 미뤘을 때의 한 줄 안내(app.js renderMarksNote) -->
 <p id="marks-note" class="notice warn marks-note" hidden></p>
+<!-- 지금 리그가 아닌 리그의 기록을 볼 때만(app.js renderLeagueNote) -->
+<p id="league-note" class="notice marks-note" hidden></p>
 <main id="main" class="main" tabindex="-1">
   <p class="muted">불러오는 중</p>
 </main>
@@ -47,6 +47,8 @@
 <script src="options-view.js"></script>
 <script src="unknown-view.js"></script>
 <script src="glyphs-view.js"></script>
+<script src="regex-view.js"></script>
+<script src="deaths-view.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

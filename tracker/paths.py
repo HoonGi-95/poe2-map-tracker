@@ -29,6 +29,7 @@ NAMES = {
     "grid_shot": "grid-shot.png",       # [보상 칸 정하기]가 찍은 게임 화면. 칸 정하기 창이 읽자마자 지운다
     "update": "update",                 # 새 버전을 받는 동안의 임시 자리(update_files.py). 끝나면 지운다
     "update_old": "update-old.json",    # 업데이트가 옆에 남긴 예전 버전 폴더의 목록. 여기 있는 것만 지운다(selfupdate.py)
+    "regexes": "regexes.json",          # 게임 검색창에 붙여 넣을 정규식 목록(regexes.py)
     "logs": "logs",                     # 오버레이 [통계]·[설정]이 띄운 명령의 출력
 }
 

@@ -7,6 +7,7 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -85,6 +86,63 @@ class StatsViews(unittest.TestCase):
         self.assertIn(f"{both} · 판 2", n["unknown"])
         self.assertEqual(n["imgs"], 0)
 
+    def test_price_times_and_categories_not_received(self):
+        p, todo = self.out["prices"], "아직 받지 않았습니다. 은신처에서 [통계]를 누르면 받습니다."
+        self.assertEqual({k: v["label"] for k, v in p.items()}, {
+            "same": "시세 12-25 00:20", "hours": "시세 12-25 09:10 ~ 14:20", "days": "시세 12-23 ~ 12-25",
+            "missing": "일부 시세 없음 12-25 00:20", "failed": "일부 시세 없음 12-25 00:20", "none": "시세 없음"})
+        self.assertIn("2026-12-23 21:10 ~ 2026-12-25 00:20", " ".join(p["days"]["more"]))
+        self.assertIn("받은 때가 다릅니다", " ".join(p["days"]["more"]))
+        self.assertNotIn("받은 때가 다릅니다", " ".join(p["same"]["more"]))
+        for name, shown in (("same", False), ("missing", True), ("failed", False), ("none", True)):
+            self.assertEqual((todo in " ".join(p[name]["more"]), todo in p[name]["items"]), (shown, shown), name)
+        self.assertTrue(p["missing"]["told"])
+        self.assertTrue(all(t and todo in t for t in p["missing"]["told"]))
+        self.assertIn("network down", " ".join(p["failed"]["more"]))
+
+    def test_other_leagues_only_when_they_have_records(self):
+        o = self.out["leagues"]
+        there = [["지난 리그 (묶음 2개)", "#/league/%EC%A7%80%EB%82%9C%20%EB%A6%AC%EA%B7%B8"]]
+        self.assertEqual({k: v["links"] for k, v in o.items()}, {"one": [], "empty": [], "two": there, "fresh": there})
+        self.assertTrue(all(v["select"] == 0 and v["note"] for v in o.values()))
+        self.assertEqual((o["two"]["last"], o["fresh"]["last"]), ("other-leagues", "other-leagues"))
+        self.assertIn("[다른 리그 기록 보기]에", o["fresh"]["body"])
+        t = o["two"]["there"]
+        self.assertEqual((t["asked"], t["hidden"], t["links"]), ("지난 리그", False, 0))
+        self.assertIn("다른 리그의 기록을 보고 있습니다: 지난 리그", t["note"])
+        self.assertTrue(all("%EC%A7%80%EB%82%9C" in href for href in t["menu"]), t["menu"])
+        self.assertTrue(o["two"]["regexNote"][0].startswith("#/regex/"))
+        self.assertTrue(o["two"]["regexNote"][1])           # 리그와 상관없는 화면에는 다른 리그 안내가 없다
+        self.assertTrue(o["two"]["back"])
+
+    def test_regexes(self):
+        r = self.out["regex"]
+        self.assertEqual(r["menu"], "정규식")
+        self.assertEqual(r["rows"], ['<b>이름</b> 가12자"가|나: [0-9]"복사고치기▲▼삭제', "이름 나1자다복사고치기▲▼삭제"])
+        self.assertEqual((r["before"], r["copied"]), (0, ['"가|나: [0-9]"']))
+        self.assertIn("Ctrl+V", r["said"])
+        self.assertEqual((r["error"], r["closed"]), ("안 됩니다", 0))
+        self.assertEqual(r["posts"][1:], [
+            {"op": "add", "kind": "tablet", "name": "", "text": "라"}, {"op": "lines", "kind": "tablet", "lines": "가\t나"},
+            {"op": "move", "id": 2, "step": -1}, {"op": "delete", "id": 2}])
+        self.assertIn("아직 없습니다", r["empty"])
+
+    def test_deaths(self):
+        self.assertEqual(self.out["deaths"]["menu"], "사망")
+        r = self.out["deathsEdit"]
+        for part in ("파티원의 죽음", "모두 20판 중 2판 사망 (10%)", "경로석 모름 8판 중 1판 사망", "나 #%", "5–9", "판 적음", "그 전의 판 7개는 뺐습니다", "죽었다 살아 나옴"):
+            self.assertIn(part, r["text"])
+        self.assertIn("<b>나</b> 5%", r["rows"][0])
+        self.assertIn("분석 전이 기능 전의 판", r["rows"][1])
+        self.assertIn("사망 표시 지우기", r["rows"][0])
+        self.assertIn("경로석 모름(등록하지 않은 판)", r["rows"][1])
+        self.assertNotIn("사망 표시 지우기", r["rows"][1])      # 기록 중인 묶음은 고치지 않는다
+        self.assertIn("되돌릴 수 있습니다", r["asked"])
+        self.assertEqual([(p["op"], p["run"], p.get("died")) for p in r["posts"]], [("run.died", 9, False), ("run.delete", 9, None)])
+
+    def test_edit_log_has_only_close(self):
+        self.assertEqual((self.out["leagues"]["two"]["log"], self.out["leagues"]["two"]["closed"]), (["닫기"], 0))
+
     def test_map_names(self):
         """맵 칸은 이름(지역 ID는 풍선말로), 모르면 지역 ID. 손으로 추가한 판은 적은 글 그대로."""
         shown = self.out["maps"]        # 처음에는 앞의 몇 판만 보인다
@@ -98,7 +156,7 @@ class StatsViews(unittest.TestCase):
 
     def test_home(self):
         o = self.out["home"]
-        self.assertEqual(o["menus"], ["요약", "기록", "옵션 비교", "정리할 것"])
+        self.assertEqual(o["menus"], ["요약", "기록", "옵션 비교", "사망", "정규식", "정리할 것"])
         self.assertEqual(o["menu"], "요약")
         div = sum(b["divine"] for b in self.list)
         hours = sum(b["seconds"] for b in self.list) / 3600
@@ -156,6 +214,15 @@ class StatsViews(unittest.TestCase):
         self.assertEqual(t["see"], ["#/", True])
         self.assertIn("은신처에서 [통계]를 누르면 계산합니다", t["inMap"])
         self.assertEqual([a["count"] for a in t["early"]], ["1023"])         # [여기까지만 하고 계산하기]
+
+    def test_teaching_stops_when_the_missing_digit_is_not_there(self):
+        """캡처에 없는 숫자를 찾으려고 숫자 없는 칸을 계속 묻지 않는다. 첫 화면의 칸 수와 묻는 수가 비슷하다."""
+        t = self.out["teach"]
+        self.assertEqual(t["noisy"].count("-"), 2, t["noisy"])      # 얻은 것 없이 두 번이면 의심스러운 칸은 그만
+        self.assertEqual(set("".join(t["noisy"])) - {"-"}, set("012345689"))
+        promised = int(re.search(r"칸 (\d+)개쯤", t["promised"])[1])
+        self.assertLessEqual(abs(promised - len(t["noisy"])), 2, (promised, t["noisy"]))
+        self.assertIn("7은 캡처에 아직 나오지 않았습니다", t["noisyDone"])
 
     def test_best_is_never_below_average(self):
         """최고·최저는 평균에 들어간 묶음 중에서 고른다. 기록 중인 묶음도."""

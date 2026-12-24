@@ -1,6 +1,6 @@
-"""클립보드의 글자(등록 키)를 한 번 읽는다(Windows, ctypes). 사용자가 누를 때만 부른다.
+"""클립보드의 글자를 한 번 읽거나(등록 키) 한 번 쓴다(오버레이의 [정규식], write_text). Windows, ctypes. 사용자가 누를 때만 부른다.
 
-클립보드에 쓰거나, 변화를 감시하거나, 키 입력을 보내지 않는다(Ctrl+C는 copykey.py). 실패하면 다시 시도하지 않는다.
+변화를 감시하거나, 키 입력을 보내지 않는다(Ctrl+C는 copykey.py). 실패하면 다시 시도하지 않는다.
 sequence()와 wait_copied()는 내용이 아니라 클립보드의 순번만 본다: 등록 키로 Ctrl+C를 보낸 뒤 게임이 복사를 마쳤는지
 알려고, 그때만 COPY_SECONDS까지 본다(늘 지켜보지 않는다).
 """
@@ -9,6 +9,7 @@ import time
 from ctypes import wintypes
 
 CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 2
 COPY_SECONDS = 0.5      # Ctrl+C를 보낸 뒤 순번이 바뀌기를 기다리는 상한
 STEP_SECONDS = 0.01
 
@@ -34,6 +35,14 @@ def _api():
     kernel32.GlobalUnlock.restype = wintypes.BOOL
     kernel32.GlobalSize.argtypes = [wintypes.HGLOBAL]
     kernel32.GlobalSize.restype = ctypes.c_size_t
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
     return user32, kernel32
 
 
@@ -79,3 +88,32 @@ def read_text():
             kernel32.GlobalUnlock(handle)
     finally:
         user32.CloseClipboard()
+
+
+def write_text(text, hwnd, api=_api):
+    """클립보드를 text로 바꾼다. 읽지 않는다. 열거나 쓰지 못하면 ClipboardError(다시 시도하지 않음).
+    hwnd: 이 프로그램의 창(주인 없이 비우면 SetClipboardData가 실패한다, Microsoft OpenClipboard 문서).
+    넣을 것을 먼저 만든 뒤에 비운다: 메모리가 모자라 실패해도 있던 내용은 남는다."""
+    user32, kernel32 = api()
+    data = text.encode("utf-16-le", "surrogatepass") + b"\0\0"
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+    if not handle:
+        raise ClipboardError("메모리가 모자랍니다")
+    given = False       # SetClipboardData가 성공하면 메모리는 Windows 것이다
+    try:
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            raise ClipboardError("메모리를 쓰지 못했습니다")
+        ctypes.memmove(ptr, data, len(data))
+        kernel32.GlobalUnlock(handle)
+        if not user32.OpenClipboard(hwnd):
+            raise ClipboardError("다른 프로그램이 클립보드를 쓰고 있습니다")
+        try:
+            given = bool(user32.EmptyClipboard() and user32.SetClipboardData(CF_UNICODETEXT, handle))
+        finally:
+            user32.CloseClipboard()
+        if not given:
+            raise ClipboardError("클립보드에 쓰지 못했습니다")
+    finally:
+        if not given:
+            kernel32.GlobalFree(handle)

@@ -50,6 +50,40 @@ AGREE = 0.6           # 견본 중 이 비율 이상이 획이라고 한 픽셀�
 AGREE_DARK = 0.8        # 테두리('.')는 더 엄하게: 어두운 바탕 위의 견본에서는 바탕도 어둡게 보이기 때문이다
 DIGITS = "0123456789"
 ROMAN = "IVX"
+# 물어볼 칸을 고를 때만 쓰는 기준(숫자가 아닌 조각 거르기, docs/recognition.md "숫자가 아닌 칸은 묻지 않는다")
+SLANT = 0.2             # 줄마다 이만큼(px) 넘게 옆으로 가며
+SLANT_THICK = 0.17      # 곧은 선에서 글자 높이의 이 배 안에만 픽셀이 있으면 비스듬한 막대다. 숫자에는 없다(7은 윗변이 벗어난다)
+BLACK = 20              # 가장 밝은 채널이 이 이하면 글자 둘레의 검은색. 아이템 칸의 바탕색(파란 29, 붉은 43)은 아니다
+LINE_SLACK = 2          # 53px에서 숫자 줄의 위·아래 끝이 다른 숫자들과 이만큼 넘게 다르면 숫자 자리가 아니다
+SURE_UNITS = 6          # 다른 칸에도 있는 모양이 이만큼은 있어야 그것을 본보기로 자리와 테두리를 견준다
+
+
+def slanted(piece, ink_height):
+    """조각이 비스듬한 곧은 막대 하나인지(무기 자루의 빛나는 부분 등)."""
+    n = len(piece.pixels)
+    my, mx = sum(y for _, y in piece.pixels) / n, sum(x for x, _ in piece.pixels) / n
+    spread = sum((y - my) ** 2 for _, y in piece.pixels)
+    slope = sum((y - my) * (x - mx) for x, y in piece.pixels) / spread if spread else 0
+    if abs(slope) < SLANT:
+        return False
+    reach = max(1.0, SLANT_THICK * ink_height) * (1 + slope ** 2) ** 0.5
+    return all(abs(x - mx - slope * (y - my)) <= reach for x, y in piece.pixels)
+
+
+def digit_like(found, layout):
+    """찾은 줄이 숫자일 수 있는지: 조각마다 숫자만 한 크기이고, 자리 밖으로 이어지지 않고, 비스듬한 막대가 아니다.
+    숫자끼리 닿아 한 조각이 된 것은 넓어도 된다."""
+    h = layout.ink_height
+    return all(GLYPH_HEIGHT[0] * h <= u.height <= GLYPH_HEIGHT[1] * h and u.width <= GLYPH_WIDTH_MAX * h * layout.max_glyphs
+               and len(u.pixels) >= MIN_INK * h ** 2 and u.x0 > 0 and u.y0 > 0 and u.x1 < found.bits.w - 1 and u.y1 < found.bits.h - 1
+               and not slanted(u, h) for u in found.units)
+
+
+def _black_rate(rows, x0, y0, piece, ink):
+    """조각 둘레 가운데 검은 픽셀의 비율. x0, y0: 영역의 그림 자리."""
+    ring = {(x + i, y + j) for x, y in piece.pixels for i, j in ((1, 0), (-1, 0), (0, 1), (0, -1))} - ink
+    black = [max(rows[y0 + y][4 * (x0 + x):4 * (x0 + x) + 3]) <= BLACK for x, y in ring]
+    return sum(black) / len(black) if black else 0.0
 
 
 def _scaled(v, scale):
@@ -67,21 +101,22 @@ class LineLayout:
     letters: str
     ink_height: int         # 글자 획의 높이(대략)
     scale: float
+    crisp: object = None    # 또렷한 픽셀만 볼 때의 획 높이(px). 확인하지 않은 칸 크기면 None(marks.crisp_height)
 
     @classmethod
-    def from_config(cls, name, spec, base_cell, cell):
+    def from_config(cls, name, spec, base_cell, cell, crisp=False):
         s = cell / base_cell
         x0, y0, x1, y1 = spec["area"]
         a, b = spec["anchor_at"]
         return cls(name, (round(x0 * s), round(y0 * s), min(cell, round(x1 * s)), min(cell, round(y1 * s))),
                    spec["anchor"], (round(a * s), round(b * s)), spec["max_glyphs"], spec["letters"],
-                   _scaled(spec["ink_height"], s), s)
+                   _scaled(spec["ink_height"], s), s, _scaled(spec["ink_height"], s) if crisp else None)
 
 
 def layouts(cfg, cell):
     """config의 marks_learn.layout(53px에서 잰 배치)을 칸 크기 cell로 옮긴 {"count": LineLayout, "mark": LineLayout}."""
     spec = cfg["marks_learn"]["layout"]
-    return {k: LineLayout.from_config(k, spec[k], spec["cell"], cell) for k in ("count", "mark")}
+    return {k: LineLayout.from_config(k, spec[k], spec["cell"], cell, marks.crisp_height(cfg, cell) is not None) for k in ("count", "mark")}
 
 
 # ---- 자르기
@@ -114,13 +149,16 @@ class Piece:
 
 
 class AreaBits:
-    """영역 하나의 획·테두리 픽셀(marks._Area와 같은 판정)."""
+    """영역 하나의 획·테두리 픽셀(marks._Area와 같은 판정). 글자가 또렷한 화면이면 또렷한 픽셀만 본다.
+    shade: 견본에 남길 테두리. 읽을 때와 같은 너그러운 기준이다(또렷한 것만 남기면 닮은 숫자끼리의 차이가 준다)."""
 
-    def __init__(self, rows, x0, y0, w, h):
-        a = marks._Area(rows, x0, y0, w, h)
+    def __init__(self, rows, x0, y0, w, h, height):
+        loose = marks._Area(rows, x0, y0, w, h)
+        a = marks.crisp_area(rows, x0, y0, w, h, height) or loose
         self.w, self.h = w, h
         self.ink = {(x, y) for y in range(h) for x in range(w) if a.ink[y] >> x & 1}
         self.dark = {(x, y) for y in range(h) for x in range(w) if a.dark[y] >> x & 1}
+        self.shade = {(x, y) for y in range(h) for x in range(w) if loose.dark[y] >> x & 1}
 
 
 def pieces(bits, layout):
@@ -160,7 +198,7 @@ class Found:
 def find_line(rows, cx, cy, layout):
     """칸(왼쪽 위 cx, cy)의 한 줄에서 기준 쪽부터 이어진 글자 조각. 없으면 None."""
     ax0, ay0, ax1, ay1 = layout.area
-    bits = AreaBits(rows, cx + ax0, cy + ay0, ax1 - ax0, ay1 - ay0)
+    bits = AreaBits(rows, cx + ax0, cy + ay0, ax1 - ax0, ay1 - ay0, layout.crisp)
     found = pieces(bits, layout)
     if not found:
         return None
@@ -220,12 +258,12 @@ def _cut(piece, k, min_width):
     return Piece(left), Piece(right)
 
 
-def _cut_at(piece, width, min_width):
-    """맨 왼쪽 글자의 획 너비(width)를 알 때: 그 자리 ±1 안에서 이음이 가장 적은 곳을 끊는다(더 넓게 보면
+def _cut_at(piece, width, min_width, slack=1):
+    """맨 왼쪽 글자의 획 너비(width)를 알 때: 그 자리 ±slack 안에서 이음이 가장 적은 곳을 끊는다(더 넓게 보면
     0처럼 가운데가 빈 글자의 안쪽이 이음이 더 적어 그 안을 끊는다)."""
     best = None
     target = piece.x0 + width
-    for c in range(max(piece.x0 + min_width, target - 1), min(piece.x1 - min_width + 2, target + 2)):
+    for c in range(max(piece.x0 + min_width, target - slack), min(piece.x1 - min_width + 2, target + slack + 1)):
         cost = _links(piece.pixels, c) + abs(c - target) * 0.5
         if best is None or cost < best[0]:
             best = (cost, c)
@@ -261,6 +299,18 @@ def _allot(units, text, widths):
     return counts
 
 
+def _width_in(unit, text, widths):
+    """닿은 조각 unit이 글자들 text일 때 맨 왼쪽 글자의 획 너비. 모르면 None.
+    같은 숫자끼리 닿았으면(00) 똑같이 나누고, 나머지 글자의 너비를 다 알면 뺀다."""
+    if len(set(text)) == 1:
+        return round(unit.width / len(text))
+    if text[0] in widths:
+        return widths[text[0]]
+    if all(ch in widths for ch in text[1:]):
+        return unit.width - sum(widths[ch] for ch in text[1:])
+    return None
+
+
 def split(found, n, layout, text=None, widths=None):
     """찾은 줄을 글자 n개로 나눈다. [Piece] 또는 None(나눌 수 없음).
     먼저 조각마다 글자 몇 개가 닿았는지 정하고, 여러 글자인 조각을 왼쪽부터 끊는다. widths(다른 칸에서 떨어져
@@ -273,9 +323,11 @@ def split(found, n, layout, text=None, widths=None):
     out, i = [], 0
     for unit, k in zip(units, counts):
         while k > 1:
-            ch = text[i] if text else None
-            got = (_cut_at(unit, widths[ch], min_width) if widths and ch in widths
-                   else _cut(unit, k, min_width))
+            width = _width_in(unit, text[i:i + k], widths or {}) if text else None
+            if width and len(set(text[i:i + k])) == 1:       # 똑같이 나눈다. 0끼리는 닿은 자리보다 가운데의 이음이 적어 살피면 틀린다
+                got = _cut_at(unit, width, min_width, 0)
+            else:
+                got = _cut_at(unit, width, min_width) if width and width >= min_width else _cut(unit, k, min_width)
             if got is None:
                 return None
             out.append(got[0])
@@ -298,7 +350,7 @@ def sample(found, piece):
         for x in range(x0, x0 + w):
             if (x, y) in piece.pixels:
                 row.append(1)
-            elif (x, y) in bits.dark and (x, y) in near:
+            elif (x, y) in bits.shade and (x, y) in near:
                 row.append(2)
             else:
                 row.append(0)
@@ -411,7 +463,8 @@ def cut_cell(rows, cx, cy, layout, text, widths=None):
     lo, hi = layout.ink_height * GLYPH_HEIGHT[0], layout.ink_height * GLYPH_HEIGHT[1]
     for p in parts:
         if (not lo <= p.height <= hi or p.width > layout.ink_height * GLYPH_WIDTH_MAX
-                or len(p.pixels) < MIN_INK * layout.ink_height ** 2):
+                or len(p.pixels) < MIN_INK * layout.ink_height ** 2
+                or (layout.letters == DIGITS and slanted(p, layout.ink_height))):
             return Cut(text, [], "글자 크기가 맞지 않습니다(아이콘이 붙었거나 글자가 가려졌을 수 있습니다)")
     out = []
     for ch, p in zip(text, parts):
@@ -435,14 +488,16 @@ def glyph_widths(cuts, known=None):
     return {ch: max(set(ws), key=ws.count) for ch, ws in seen.items()}
 
 
-def cut_all(items, layout_map):
+def cut_all(items, layout_map, known=None):
     """items: [(key, rows, cx, cy, line, text)]. 두 번 자른다: 먼저 그냥 자르고, 떨어져 보인 글자들의 너비를 얻어
     닿은 글자가 든 칸을 그 너비로 다시 자른다(글자 셋이 닿은 1000 같은 칸을 가운데서 가르지 않게).
+    known: 전에 익힌 숫자의 획 너비 {글자: px}. 이번에 떨어져 보인 것이 있으면 그쪽을 쓴다.
     ({"count": [Cut], "mark": [Cut]}, [(key, line, why)])"""
     done = [(item, cut_cell(item[1], item[2], item[3], layout_map[item[4]], item[5])) for item in items]
     widths = {line: {} for line in layout_map}
     for _ in range(2):      # 둘째 바퀴: 첫 바퀴에서 아는 너비로 끊어 새로 알게 된 글자(0 등)의 너비로 한 번 더
-        widths = {line: glyph_widths([c for it, c in done if it[4] == line and not c.why], widths[line] or None)
+        widths = {line: {**((known or {}) if line == "count" else {}),
+                         **glyph_widths([c for it, c in done if it[4] == line and not c.why], widths[line] or None)}
                   for line in layout_map}
         again = []
         for item, cut in done:
@@ -611,16 +666,57 @@ def recent_captures(db, cell=None, limit=40):
     return cell, out
 
 
+def _middle(values):
+    return sorted(values)[len(values) // 2]
+
+
+def _off_line(found, scale):
+    """숫자 자리에서 벗어났거나 검은 테두리가 없는 칸의 번호들. found: [(놓인 자리, 모양 번호들, [(위, 아래, 검은 테두리 비율)])].
+    숫자는 늘 같은 줄에 같은 테두리로 찍히므로, 여러 자리에 나온 모양(숫자일 것)의 가운데값과 견준다. 글꼴과 해상도를 몰라도 된다."""
+    places = {}
+    for at, shapes, _ in found:
+        for s in shapes:
+            places.setdefault(s, set()).add(at)
+    sure = [u for _, shapes, units in found for s, u in zip(shapes, units) if len(places[s]) > 1]
+    if len(sure) < SURE_UNITS:
+        return set()
+    top, bottom, black = (_middle([u[i] for u in sure]) for i in range(3))
+    slack = max(2.0, LINE_SLACK * scale)
+
+    def off(u):
+        return abs(u[0] - top) > slack or abs(u[1] - bottom) > slack or u[2] < black / 2
+
+    if sum(map(off, sure)) * 4 > len(sure):     # 본보기끼리도 제각각이면 이 화면에서는 믿을 기준이 아니다
+        return set()
+    return {i for i, (_, _, units) in enumerate(found) if any(map(off, units))}
+
+
+def _not_digits(db, cid, rows, grid, cfg):
+    """이 캡처에서 묻지 않을 칸들: 여러 칸짜리(장비)와, 전에 분석해 뺀 칸(경로석·서판·주얼). 아이템으로 알아본 칸은 남긴다.
+    아이콘은 대조하지 않는다(무겁다, docs/recognition.md)."""
+    from . import inventory, large
+    from .store import excluded_area, excluded_list, reward_area
+    known = set(db.execute("SELECT row, col FROM rewards WHERE capture_id=? AND item_id IS NOT NULL AND row >= 0 AND rows IS NULL", (cid,)))
+    out = {at for e in excluded_list(db.execute("SELECT excluded FROM captures WHERE id=?", (cid,)).fetchone()[0])
+           for at in excluded_area(e)}
+    for area in db.execute("SELECT row, col, rows, cols FROM rewards WHERE capture_id=? AND rows IS NOT NULL", (cid,)):
+        out |= reward_area(*area)       # 여러 칸짜리 시세 아이템
+    params = inventory.large_items(cfg)
+    if params is not None:
+        out |= {at for b in large.find(rows, grid, params, known) for at in large.cells_of(b)}
+    return out - known
+
+
 def scan(db, image_dir, cfg, cell=None, capture_view=None, log=None):
     """답할 칸 찾기: 최근 캡처의 칸 중 개수 자리(왼쪽 위)에 숫자가 있어 보이는 칸. box: 숫자가 있는 자리(칸 기준, 테두리를 그린다).
     capture_view(캡처 dict) -> 화면에 줄 캡처(이미지 주소, 크기, 격자). 응답은 docs/web-api.md "숫자 알려 주기"."""
     opts = cfg["marks_learn"]
     cell, caps = recent_captures(db, cell, opts["scan_captures"])
-    out = {"cell": cell, "cells": [], "captures": {}, "scanned": 0, "unreadable": 0}
+    out = {"cell": cell, "cells": [], "captures": {}, "wide": [], "scanned": 0, "unreadable": 0}
     if cell is None:
         return out
     lay = layouts(cfg, cell)["count"]
-    shapes = Shapes()
+    shapes, measured = Shapes(), []
     for cid, image, grid_text, taken in caps:
         try:
             rows = _read_capture(image_dir, image)
@@ -631,25 +727,30 @@ def scan(db, image_dir, cfg, cell=None, capture_view=None, log=None):
                 log(f"[숫자 알려 주기] 캡처 #{cid}의 이미지를 읽지 못했습니다: {err}")
             continue
         out["scanned"] += 1
-        found_any = False
+        skip = _not_digits(db, cid, rows, grid, cfg)
         for row in range(grid.rows):
             for col in range(grid.cols):
                 x0, y0 = grid.origin(col, row)
                 f = find_line(rows, x0, y0, lay)
-                if f is None or not f.clear:
+                if (row, col) in skip or f is None or not f.clear or not digit_like(f, lay):
                     continue
                 dx, dy = f.origin
+                measured.append([(u.y0, u.y1, _black_rate(rows, x0 + dx, y0 + dy, u, f.bits.ink)) for u in f.units])
                 out["cells"].append({
                     "capture_id": cid, "row": row, "col": col, "shapes": [shapes.add(shape_of(u)) for u in f.units],
                     "box": [dx + f.x0 - 1, dy + min(u.y0 for u in f.units) - 1,
                             dx + f.x1 + 2, dy + max(u.y1 for u in f.units) + 2]})
-                found_any = True
-        if found_any and capture_view:
+        if capture_view:
             out["captures"][str(cid)] = capture_view({"id": cid, "taken_at": taken, "analyzed_at": None,
                                                       "unknown": None, "image": image, "grid": grid_text})
         rows = None
         if len(out["cells"]) >= opts["scan_cells"]:
             break
+    off = _off_line([((c["row"], c["col"]), c["shapes"], units) for c, units in zip(out["cells"], measured)], lay.scale)
+    out["cells"] = [c for i, c in enumerate(out["cells"]) if i not in off]
+    out["wide"] = sorted({s for c in out["cells"] for s in c["shapes"] if shapes.leaders[s][0] > lay.ink_height * GLYPH_WIDTH_MAX})
+    used = {str(c["capture_id"]) for c in out["cells"]}
+    out["captures"] = {k: v for k, v in out["captures"].items() if k in used}
     return out
 
 
@@ -732,9 +833,9 @@ def make(db, image_dir, cfg, cell, answers, made_at, old=None, check_others=True
             continue
         rows, grid = got
         items.append((i, rows, *grid.origin(a["col"], a["row"]), "count", a["count"]))
-    cuts, bad = cut_all(items, lay)
-    unusable += [{**answers[i], "why": why} for i, _, why in bad]
     kept = {ch: rows for ch, rows in ((old or {}).get("count", {}).get("glyphs") or {}).items() if ch in DIGITS}
+    cuts, bad = cut_all(items, lay, {ch: _template_shape(rows)[0] for ch, rows in kept.items()})
+    unusable += [{**answers[i], "why": why} for i, _, why in bad]
 
     def attempt(drop, some=None, strict=False):
         """drop을 뺀 숫자로 만든 (기준 모양, 문제, 읽는 도구). some: 이 답들만으로."""
@@ -745,7 +846,7 @@ def make(db, image_dir, cfg, cell, answers, made_at, old=None, check_others=True
             glyphs.update({ch: rows for ch, rows in kept.items() if ch not in glyphs and ch not in drop})
         if strict:
             profile["careful"] = True
-        return profile, problems, marks.MarkReader(profile, cell)
+        return profile, problems, marks.MarkReader(profile, cell, marks.crisp_height(cfg, cell))
 
     saved = [{k: a[k] for k in ("capture_id", "row", "col", "count")} for a in answers]
     wrong_way = suspects(cuts["count"])
@@ -792,7 +893,7 @@ def make(db, image_dir, cfg, cell, answers, made_at, old=None, check_others=True
 
 def is_strict(cfg, cell):
     """실제 게임 화면으로 확인한 칸 크기(marks_learn.checked_cells, 지금은 1080p의 53)에서 1픽셀 넘게 다르면 True."""
-    return not any(abs(cell - c) <= 1 for c in cfg["marks_learn"].get("checked_cells", []))
+    return not marks.checked(cfg["marks_learn"].get("checked_cells"), cell)
 
 
 def cross_check(answers, opened, reader_of):
@@ -828,13 +929,11 @@ def check(reader, answers, opened, skip=()):
 def unlearned(rows, cx, cy, layout, reader):
     """개수 자리에 아직 익히지 않은 숫자가 있어 보이는지: 떨어져 보인 글자 하나가 아는 어느 숫자와도 닮지 않았다."""
     f = find_line(rows, cx, cy, layout)
-    if f is None or not f.clear:
+    if f is None or not f.clear or not digit_like(f, layout):
         return False
     known = [_template_shape(["".join("#" if bits >> x & 1 else " " for x in range(g.w)) for bits in g.ink])
              for g in reader.count_line.glyphs]
-    lo, hi = layout.ink_height * GLYPH_HEIGHT[0], layout.ink_height * GLYPH_HEIGHT[1]
-    return any(lo <= u.height <= hi and u.width <= layout.ink_height * GLYPH_WIDTH_MAX
-               and len(u.pixels) >= MIN_INK * layout.ink_height ** 2
+    return any(u.width <= layout.ink_height * GLYPH_WIDTH_MAX
                and max((_shape_iou(shape_of(u), k) for k in known), default=0) < SAME_SHAPE for u in f.units)
 
 

@@ -31,7 +31,7 @@ ul.dots-help { list-style: none; padding: 0; }
   font: inherit; color: var(--text); cursor: pointer; text-align: left;
 }
 .opt-open:hover .opt-label { color: var(--gold-2); text-decoration: underline; }
-.opt-label { min-width: 0; overflow-wrap: anywhere; }
+.opt-label { min-width: 0; }
 .data .row-dim .opt-open { color: var(--text-2); }
 .opt-kind {
   flex: none; font-size: 11px; padding: 0 5px; border: 1px solid var(--line); border-radius: var(--radius);
@@ -54,7 +54,7 @@ ul.dots-help { list-style: none; padding: 0; }
 
 /* ---- 고른 옵션 */
 .opt-detail { border-color: var(--bronze-2); scroll-margin-top: 80px; }
-.opt-detail h3 { overflow-wrap: anywhere; scroll-margin-top: 90px; }
+.opt-detail h3 { scroll-margin-top: 90px; }
 .opt-detail h3:focus { outline: none; }
 .opt-slot:empty { display: none; }
 .opt-facts { display: grid; grid-template-columns: max-content 1fr; gap: 2px var(--s4); font-size: var(--fs-s); }

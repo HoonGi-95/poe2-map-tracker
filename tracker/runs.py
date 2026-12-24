@@ -3,9 +3,8 @@
 규칙
 - 맵 지역에 들어가면 판이 시작된다.
 - 은신처로 돌아오면 판이 끝난다(completed).
-- 단, 사망 직후 은신처로 돌아온 경우는 종료로 보지 않는다(died).
-  같은 맵(지역+시드)에 다시 들어가면 그 판을 이어서 재고(끝내면 정상 판),
-  다른 맵을 시작하면 맵을 잃은 것으로 보고 그 판을 기록에서 지운다(on_discard).
+- 사망 직후 은신처로 돌아온 경우도 판이 끝난 것이고, 그 판에 사망 표시(Run.died)를 붙인다(사용자 결정 2026-12-25).
+  같은 맵(지역+시드)에 다시 들어가면 그 판을 이어서 재고, 죽지 않고 돌아오면 사망 표시를 뗀다.
 - 제외 지역(excluded_prefixes)은 맵 접두사로 시작해도 맵으로 보지 않는다. 경로석 없이 가는 곳
   (마을, 심연의 구덩이 등)을 판으로 치지 않기 위한 것이다. 맵도 은신처도 아닌 지역과 같이 다룬다.
 - 완료 후 같은 맵에 다시 들어가면(창고 정리 후 재입장 등) 그 판을 다시 연다.
@@ -17,7 +16,7 @@ from typing import Optional
 
 from .parser import AreaEvent, DeathEvent
 
-ACTIVE, COMPLETED, DIED, ABANDONED = "active", "completed", "died", "abandoned"
+ACTIVE, COMPLETED, ABANDONED = "active", "completed", "abandoned"
 
 
 def _iso(ts):
@@ -37,6 +36,7 @@ class Run:
     status: str = ACTIVE
     seconds: float = 0.0
     deaths: int = 0
+    died: bool = False      # 마지막으로 나온 것이 죽어서인지. 다시 들어가 있는 동안은 앞의 값 그대로다(끝날 때 다시 정한다)
     ended_at: Optional[datetime] = None
     id: Optional[int] = None
     batch_id: Optional[int] = None
@@ -45,14 +45,13 @@ class Run:
 
 class RunTracker:
     def __init__(self, map_prefixes, home_prefixes, death_window_seconds=120,
-                 on_change=None, on_new=None, on_discard=None, excluded_prefixes=()):
+                 on_change=None, on_new=None, excluded_prefixes=()):
         self.map_prefixes = tuple(map_prefixes)
         self.home_prefixes = tuple(home_prefixes)
         self.excluded_prefixes = tuple(excluded_prefixes)
         self.death_window = death_window_seconds
         self.on_change = on_change or (lambda run: None)
         self.on_new = on_new or (lambda run: None)
-        self.on_discard = on_discard or (lambda run: None)
         self.run: Optional[Run] = None
         self.in_map = False
         self.seg_start: Optional[datetime] = None
@@ -119,8 +118,6 @@ class RunTracker:
         if run and self.in_map:  # 은신처 복귀 없이 다른 맵이 시작됨(게임 종료 등)
             run.status = ABANDONED
             self.on_change(run)
-        elif run and run.status == DIED:  # 죽어서 돌아온 뒤 다른 맵: 맵을 잃었다
-            self.on_discard(run)
         self.run = Run(ev.area, ev.seed, ev.level, ev.ts, changed_at=ev.ts)
         self.in_map = True
         self.seg_start = ev.ts
@@ -133,11 +130,11 @@ class RunTracker:
             return
         run.seconds += (ev.ts - self.seg_start).total_seconds()
         self.in_map = False
-        died = (
+        run.died = (
             self.last_death is not None
             and (ev.ts - self.last_death).total_seconds() <= self.death_window
         )
         self.last_death = None
-        run.status = DIED if died else COMPLETED
+        run.status = COMPLETED
         run.ended_at = ev.ts
         self.on_change(run)

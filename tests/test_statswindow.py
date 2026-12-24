@@ -15,10 +15,11 @@ import urllib.request
 from unittest import mock
 
 from tracker import __main__ as main
-from tracker import editserver, menu, paths, settings, statswindow as sw, tray, webdata
+from tracker import datastate, editserver, gamedata, menu, paths, pricing, settings, statswindow as sw, tray, webdata
 from tracker.store import Store
 
-from test_editserver import ServerBase
+from test_editserver import ITEMS, ServerBase
+from test_rewards import table
 from test_webdata import ROOT, Base
 
 EDGE = r"C:\Edge dir\msedge.exe"
@@ -139,6 +140,130 @@ class EveryWayUsesOneDoor(unittest.TestCase):
         main.wait_edit_server_gone()
         self.assertEqual(info(), {"port": old["port"]})     # 토큰은 지우고 포트만 남긴다
         self.assertFalse(main.stop_edit_server())
+
+
+class NewCategoryWhileOpen(Base):
+    """창을 열어 둔 동안 다른 프로세스(analyze-capture)가 새 분류의 보상을 적음: 진짜 stats-server 프로세스(창 없음)."""
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {paths.ENV: self.tmp})
+        env.start()
+        self.addCleanup(env.stop)
+        self.db = sqlite3.connect(paths.path("db"), timeout=10)
+        self.addCleanup(self.db.close)
+        self.store.db.backup(self.db)
+
+    def received(self, category, prices, at):
+        """stats가 전에 받아 둔 시세 파일. at: 받은 때."""
+        path = datastate.price_path(paths.path("gamedata"), "Standard", category)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(table(prices), f)
+        at = time.mktime(time.strptime(at, "%Y-%m-%d %H:%M:%S"))
+        os.utime(path, (at, at))
+
+    def test_values_come_from_the_files_already_received(self):
+        self.received("Currency", {"chaos": 0.2, "exalted": 0.01}, "2026-12-09 22:00:00")
+        self.received("Ritual", {"omen": 0.5}, "2026-12-07 21:00:00")
+        self.addCleanup(main.wait_edit_server_gone)
+        self.addCleanup(main.stop_edit_server)
+        with contextlib.redirect_stdout(io.StringIO()):
+            url, _ = main.start_edit_server()
+
+        def get(path):
+            with urllib.request.urlopen(url + path, timeout=5) as res:
+                return json.load(res)
+        first = get("api/batches/1")
+        self.assertEqual(first["prices"]["from"], first["prices"]["to"])
+        cid = self.db.execute("SELECT MIN(id) FROM captures").fetchone()[0]
+        for k, category in enumerate(("Ritual", "Abyss")):
+            self.db.execute("INSERT INTO rewards (capture_id, row, col, item_id, category, name, count) VALUES (?, 5, ?, 'omen', ?, ?, 2)",
+                            (cid, k, category, category))
+            self.db.execute("UPDATE captures SET unknown = unknown + 1 WHERE id = ?", (cid,))
+        self.db.commit()
+        self.assertEqual(get("api/ping?look=1")["rev"], 1)
+        now = get("api/batches/1")
+        items = {i["category"]: (i["unit_divine"], i["divine"]) for i in now["items"]}
+        self.assertEqual(items["Ritual"], (0.5, 1.0))
+        self.assertEqual(items["Abyss"], (None, None))      # 받아 둔 파일이 없는 분류
+        self.assertEqual((now["prices"]["from"], now["prices"]["to"], now["prices"]["missing_categories"]),
+                         ("2026-12-07 21:00:00", "2026-12-09 22:00:00", ["Abyss"]))
+        self.assertAlmostEqual(now["batch"]["divine"], first["batch"]["divine"] + 1.0)
+        listed = get("api/batches?league=Standard")
+        self.assertAlmostEqual(listed["batches"][0]["divine"], now["batch"]["divine"])
+
+
+class ReceivedPricesInTheServer(ServerBase):
+    """편집 서버가 받아 둔 시세를 다시 읽는 때: 기록의 분류나 시세 파일의 시각이 바뀌고 기록을 다시 읽을 때만."""
+
+    def setUp(self):
+        super().setUp()
+        self.data = gamedata.GameData(os.path.join(self.tmp, "gamedata"))
+        self.other = sqlite3.connect(os.path.join(self.tmp, "runs.sqlite"), timeout=10)
+        self.addCleanup(self.other.close)
+        self.write("Currency", {"chaos": 0.2, "exalted": 0.01, "divine": 1.0}, 1000)
+        self.write("Ritual", {"omen": 0.5}, 500)
+        categories = lambda: Store.reward_categories(mock.Mock(db=self.db))
+        self.read = mock.patch.object(self.data, "cached_price_table", wraps=self.data.cached_price_table).start()
+        self.asked = mock.patch.object(gamedata, "_get", side_effect=AssertionError("밖으로 요청함")).start()
+        self.addCleanup(mock.patch.stopall)
+        self.server.site.received = pricing.ReceivedPrices(categories, self.data)
+        self.server.site.refresh()
+        self.read.reset_mock()
+
+    def write(self, category, prices, at):
+        path = datastate.price_path(self.data.root, "Standard", category)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(table(prices), f)
+        os.utime(path, (at, at))
+
+    def look(self):
+        return self.get(f"/api/ping?page={'a' * 24}&server={self.server.id}&look=1")[1]["rev"]
+
+    def reward(self, category, item_id):
+        cid = self.other.execute("SELECT MIN(id) FROM captures").fetchone()[0]
+        self.other.execute("INSERT INTO rewards (capture_id, row, col, item_id, category, name, count) VALUES (?, 5, 0, ?, ?, 'x', 2)",
+                           (cid, item_id, category))
+        self.other.execute("UPDATE captures SET unknown = unknown + 1 WHERE id = ?", (cid,))
+        self.other.commit()
+
+    def units(self, bid=1):
+        return {i["item_id"]: i["unit_divine"] for i in self.get(f"/api/batches/{bid}")[1]["items"]}
+
+    def test_only_when_something_changed(self):
+        self.write("Currency", {"chaos": 0.4, "exalted": 0.01}, 2000)
+        self.assertEqual(self.look(), 0)                # 기록이 그대로면 파일도 보지 않는다
+        self.assertEqual((self.units()["chaos"], self.read.call_count), (0.2, 0))
+        self.reward("Currency", "divine")
+        self.assertEqual(self.look(), 1)
+        self.assertEqual((self.units()["chaos"], self.read.call_count), (0.4, 1))
+        self.read.reset_mock()
+        self.reward("Currency", "divine")               # 같은 분류, 같은 파일
+        self.assertEqual((self.look(), self.read.call_count), (2, 0))
+        self.reward("Ritual", "omen")
+        self.assertEqual((self.look(), self.units()["omen"]), (3, 0.5))
+        self.asked.assert_not_called()
+
+    def test_every_view_uses_the_new_prices(self):
+        """바뀐 묶음만이 아니라 목록·옵션 비교까지 같은 시세로."""
+        self.get("/api/options?league=Standard")
+        self.reward("Ritual", "omen")
+        self.look()
+        one = self.get("/api/batches?league=Standard")[1]
+        self.assertAlmostEqual(one["batches"][0]["divine"], self.get("/api/batches/1")[1]["batch"]["divine"])
+        spans = {(d["prices"]["from"], d["prices"]["to"]) for d in (one, self.get("/api/options?league=Standard")[1])}
+        self.assertEqual(len(spans), 1)
+        self.assertNotEqual(*spans.pop())
+
+    def test_an_item_put_in_by_hand(self):
+        """이 서버의 편집으로 새 분류가 생겨도 받아 둔 시세를 쓴다."""
+        self.server.editor._items = lambda: ITEMS + [{"id": "omen", "category": "Ritual", "ko": "징조", "en": "Omen"}]
+        run = self.get("/api/batches/1")[1]["runs"][0]["id"]
+        status, _ = self.edit({"op": "reward.add", "run": run, "category": "Ritual", "item_id": "omen", "count": 1})
+        self.assertEqual((status, self.units()["omen"]), (200, 0.5))
+        self.asked.assert_not_called()
 
 
 class Leaving(ServerBase):

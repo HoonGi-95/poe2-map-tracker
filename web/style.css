@@ -40,6 +40,7 @@ body {
     radial-gradient(ellipse 80% 50% at 50% -10%, rgba(120, 88, 44, 0.16), transparent 70%),
     var(--bg);
   background-attachment: fixed;
+  word-break: keep-all; overflow-wrap: break-word;      /* 한국어는 띄어쓰기에서만 줄을 바꾼다. 칸보다 긴 낱말(주소 등)만 중간에서 */
 }
 a { color: inherit; text-decoration: none; }
 a:hover { color: var(--gold-2); }
@@ -95,7 +96,6 @@ p { margin: 0; }
   position: absolute; right: 0; top: calc(100% + 6px); z-index: 6; width: min(380px, 90vw); margin: 0; padding: var(--s3) var(--s4); list-style: none;
   color: var(--text); background: var(--panel-2); border: 1px solid var(--bronze-2); border-radius: var(--radius); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.7);
 }
-.price-more li { overflow-wrap: anywhere; }
 .price-more li + li { margin-top: var(--s1); color: var(--text-2); }
 select {
   font: inherit; font-size: var(--fs-s); color: var(--text); background: #0f0d0a;
@@ -140,7 +140,7 @@ ul.plain { list-style: none; margin: 0; padding: 0; }
 .card > ul.plain, .card-head + div { margin-top: var(--s2); }
 ul.plain li { display: flex; justify-content: space-between; gap: var(--s3); padding: 9px 0; border-top: 1px solid var(--line); }
 ul.plain li:first-child { border-top: 0; }
-ul.plain li > :first-child { min-width: 0; overflow-wrap: anywhere; }
+ul.plain li > :first-child { min-width: 0; }
 ul.plain li > :last-child { white-space: nowrap; }
 ul.plain + .sub { margin-top: var(--s2); }
 
@@ -162,9 +162,8 @@ ul.plain + .sub { margin-top: var(--s2); }
 .best-link:hover b { text-decoration: underline; }
 .best-name { display: inline-flex; align-items: center; gap: var(--s2); min-width: 0; max-width: 100%; }
 /* 묶음 이름: 사용자가 친 글(40자까지). 번호는 구분용으로 작게 */
-.bname { overflow-wrap: anywhere; }
+.bname { min-width: 0; }
 .bnum { font-size: var(--fs-xs); font-weight: 400; color: var(--text-2); white-space: nowrap; }
-.recent a { overflow-wrap: anywhere; }
 .best-val > b { font-size: var(--fs-xl); }
 .is-best .best-val > b { color: var(--gold-2); }
 .card.is-best, .card.is-worst { padding-top: var(--s3); padding-bottom: var(--s3); }
@@ -346,7 +345,7 @@ td .tag + .tag, th .tag { margin-left: var(--s1); }
 .item-card-sub { font-size: var(--fs-xs); color: var(--text-2); }
 .item-card-lead { margin: 0; font-size: var(--fs-s); color: var(--text); }
 ul.mods { margin: var(--s1) 0 0; padding: var(--s1) 0 0; list-style: none; border-top: 1px solid var(--line); }
-ul.mods li { font-size: var(--fs-s); color: #8f9fd0; line-height: 1.55; overflow-wrap: anywhere; }
+ul.mods li { font-size: var(--fs-s); color: #8f9fd0; line-height: 1.55; }
 ul.chips { display: flex; flex-wrap: wrap; gap: var(--s1); margin: 2px 0 0; padding: 0; list-style: none; }
 .chip { font-size: var(--fs-xs); padding: 0 6px; border: 1px solid var(--bronze); border-radius: var(--radius); color: var(--text); background: rgba(0, 0, 0, 0.35); }
 
@@ -425,7 +424,6 @@ button.sort:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px;
 }
 .tip.on { display: block; }
 .tip-title {
-  overflow-wrap: anywhere;
   font-family: var(--serif); color: var(--gold-2); font-size: var(--fs-s); text-align: center; padding: 4px var(--s3);
   margin-bottom: var(--s2); background: linear-gradient(180deg, var(--band-1), var(--band-2)); border-bottom: 1px solid var(--bronze);
 }
@@ -494,7 +492,7 @@ button.mark-btn:focus-visible { outline: 2px solid var(--gold-2); outline-offset
   padding: var(--s3) var(--s4);
 }
 .meta dt { font-size: var(--fs-xs); color: var(--text-2); }
-.meta dd { margin: 0; font-size: var(--fs-s); overflow-wrap: anywhere; }
+.meta dd { margin: 0; font-size: var(--fs-s); }
 
 .actions { display: flex; gap: var(--s4); align-items: center; flex-wrap: wrap; }
 .btn {
@@ -684,6 +682,10 @@ ul.inline [aria-current] { color: var(--text); font-weight: 600; }
 /* ---- 숫자 알려 주기(#/glyphs, glyphs-view.js). 칸 그림은 캡처를 키워 보이므로 픽셀이 뭉개지지 않게 */
 .marks-note { max-width: 1180px; margin: var(--s4) auto 0; font-size: var(--fs-s); display: flex; gap: var(--s3); align-items: center; flex-wrap: wrap; }
 .marks-note[hidden] { display: none; }
+.other-leagues { margin-top: var(--s5); font-size: var(--fs-s); color: var(--text-2); }
+.other-leagues summary { cursor: pointer; width: max-content; max-width: 100%; }
+.other-leagues summary:hover { color: var(--gold-2); }
+.other-leagues ul { list-style: none; margin: var(--s2) 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); }
 .learn-card { padding: var(--s5); margin-bottom: var(--s4); border-color: var(--warn); border-left-width: 4px; }
 .learn-card h3 { font-size: var(--fs-l); color: var(--warn); }
 .learn-card p { margin: var(--s2) 0 var(--s4); }
@@ -719,3 +721,27 @@ ul.inline [aria-current] { color: var(--text); font-weight: 600; }
 .glyph-others { display: flex; flex-wrap: wrap; gap: var(--s2); list-style: none; padding: 0; margin: 0; }
 .glyph-others li { display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .link-btn { padding: 0; border: 0; background: none; color: var(--gold); font: inherit; cursor: pointer; text-decoration: underline; }
+
+/* ---- 정규식(#/regex, regex-view.js) */
+.rx-tools { margin: var(--s3) 0 var(--s2); }
+.rx-said { min-height: 1.5em; color: var(--gold-2); }
+.block > .rx-list { list-style: none; margin-top: 0; margin-bottom: 0; padding: 0; }
+.rx-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s2) var(--s4); padding: var(--s2) 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.rx-row:first-child { border-top: 0; }
+.rx-main { flex: 1 1 320px; min-width: 0; }
+.rx-name { display: flex; align-items: baseline; gap: var(--s2); }
+.rx-name b { min-width: 0; overflow-wrap: anywhere; }     /* 띄어쓰기 없는 긴 이름 */
+.rx-name .num { flex: none; }
+.rx-text { display: block; font: var(--fs-s)/1.5 Consolas, "D2Coding", "Malgun Gothic", monospace; color: var(--text-2); white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; user-select: all; }
+.rx-actions { display: flex; flex-wrap: wrap; gap: var(--s1); }
+
+/* ---- 사망(#/deaths, deaths-view.js) */
+.tag.died { color: #f08a7e; border-color: rgba(216, 88, 74, 0.7); background: rgba(216, 88, 74, 0.12); }
+.death-totals { list-style: none; margin: var(--s3) 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s1) var(--s5, 24px); }
+.block > .deaths { list-style: none; margin-top: 0; margin-bottom: 0; padding: 0; }
+.death { padding: var(--s3) 0; border-top: 1px solid var(--line); }
+.death:first-child { border-top: 0; padding-top: 0; }
+.death p { margin: 2px 0; }
+.death-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); }
+.death-actions { display: flex; flex-wrap: wrap; gap: var(--s1); margin-left: auto; }
+.death-stone { margin-top: var(--s1); }

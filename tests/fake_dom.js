@@ -216,9 +216,9 @@ function boot(dir, files, opts) {
   };
   const todo = item("todo", "정리할 것");
   todo.firstChild.append(h("span", { class: "badge" }));
-  const tabs = h("nav", { id: "tabs" }, h("ul", {}, item("home", "요약"), item("records", "기록"), item("options", "옵션 비교", true), todo));
+  const tabs = h("nav", { id: "tabs" }, h("ul", {}, item("home", "요약"), item("records", "기록"), item("options", "옵션 비교", true), item("deaths", "사망", true), item("regex", "정규식", true), todo));
   document.body.append(
-    h("header", {}, h("select", { id: "league" }), tabs, h("div", { id: "basis" }), h("p", { id: "marks-note" })),
+    h("header", {}, tabs, h("div", { id: "basis" }), h("p", { id: "marks-note" }), h("p", { id: "league-note" })),
     h("main", { id: "main" }), h("footer", { id: "foot" }));
   const ctx = vm.createContext(win);
   win.loaded = [];

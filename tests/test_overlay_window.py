@@ -603,6 +603,84 @@ class OverlayWindow(Base):
         self.ov.expand()
         self.assertEqual(self.ov.window_rect[2:], size)
 
+    def with_regexes(self, items):
+        """[정규식]이 있는 오버레이로 다시 만든다. 클립보드 쓰기는 가짜다."""
+        self.items, self.copied, self.reads = items, [], 0
+
+        def read():
+            self.reads += 1
+            if isinstance(self.items, Exception):
+                raise self.items
+            return list(self.items)
+
+        def copy(text):
+            if text == "막힘":
+                raise OSError("쓰는 중")
+            self.copied.append(text)
+        self.root.destroy()
+        self.root = tk.Tk()
+        commands = dict(self.ov.commands, regexes=read, copy_regex=copy)
+        self.ov = overlay.Overlay(self.root, dict(self.ov.s), KEYS, commands, self.saved.append, change_key=lambda a, s: None,
+                                  trial_register=lambda spec, done: None, defaults=dict(KEYS), reserved={}, reminder_runs=10,
+                                  keep_inside=False, front=False, monitor=lambda x, y: self.fake_monitor)
+        self.ov.reminder.area = lambda: (self.fake_monitor, None)
+        self.ov.expand()
+        self.ov.set_status(status())
+        self.ov.toggle_more()
+        self.root.update()
+        return self.ov.regex_box
+
+    def test_regexes_copy_one_per_click(self):
+        rows = [{"id": n, "kind": "tablet", "name": f"이름 {n}", "text": f"가{n}"} for n in range(20)]
+        rows += [{"id": 90, "kind": "waystone", "name": "긴 이름 " * 8, "text": "나"}, {"id": 91, "kind": "waystone", "name": "막힌 것", "text": "막힘"}]
+        box = self.with_regexes(rows)
+        self.assertEqual((self.reads, box.frame.winfo_ismapped()), (0, 0))      # 펼치기 전에는 읽지 않는다
+        width = self.ov.window_rect[2]
+        self.ov.regex_btn.invoke()
+        self.root.update()
+        self.assertEqual((self.reads, len(box.buttons), self.copied), (1, 8, []))
+        box.buttons[3].invoke()
+        self.assertEqual((self.copied, box.said["text"]), (["가3"], "복사했습니다 · 검색창에 Ctrl+V"))
+        self.ov.set_status(status(runs=2))              # 상태가 바뀌어도 다시 읽거나 그리지 않는다
+        self.assertEqual((self.reads, box.said["text"]), (1, "복사했습니다 · 검색창에 Ctrl+V"))
+        box.next.invoke()
+        box.next.invoke()
+        self.assertEqual([b["text"] for b in box.buttons], ["이름 16", "이름 17", "이름 18", "이름 19"])
+        self.assertEqual(str(box.next["state"]), "disabled")
+        box.pick("waystone")
+        self.root.update()
+        self.assertTrue(box.buttons[0]["text"].endswith("…"))
+        self.assertEqual(self.ov.window_rect[2], width)
+        box.buttons[1].invoke()
+        self.assertIn("복사하지 못했습니다", box.said["text"])
+        self.assertEqual(self.copied, ["가3"])
+        self.ov.collapse()
+        self.assertEqual(box.buttons, [])
+        self.assertFalse(self.ov.show_regexes)
+        self.assertEqual(self.reads, 1)
+
+    def test_regexes_fit_a_small_screen(self):
+        self.fake_monitor = self.fake_monitor[:2] + (1280, 720)
+        box = self.with_regexes([{"id": n, "kind": "tablet", "name": f"이름 {n}", "text": "가"} for n in range(25)])
+        for s in (status(), status(recording=False), status(tablet_names=["가짜 서판"] * 4)):
+            self.ov.set_status(s)
+            self.ov.toggle_regexes()
+            self.root.update()
+            self.assertLessEqual(self.root.winfo_reqheight(), 720)
+            self.assertGreaterEqual(len(box.buttons), 3)
+            self.ov.toggle_regexes()
+
+    def test_regexes_empty_or_broken(self):
+        box = self.with_regexes([])
+        self.ov.toggle_regexes()
+        self.assertIn("통계 창의 [정규식]에서 추가", box.said["text"])
+        self.ov.toggle_regexes()
+        self.items = ValueError("읽지 못함")
+        self.ov.toggle_regexes()
+        self.assertEqual((box.said["text"], self.reads), ("읽지 못함", 2))
+        self.ov.toggle_keys_box()       # 하나를 펼치면 다른 것은 접는다
+        self.assertEqual((self.ov.show_regexes, box.frame.winfo_ismapped()), (False, 0))
+
     def test_width_does_not_change_with_long_texts(self):
         self.ov.expand()
         widths = set()

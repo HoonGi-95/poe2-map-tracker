@@ -9,12 +9,12 @@
 import json
 import os
 
-from . import large, marks_files
+from . import large, marks_files, multicell
 from .capture import LocalGrid
-from .inventory import excluded_cells, to_records
+from .inventory import READ, excluded_cells, to_records
 from .png import read_png
 from .report import excluded_text, kind_names
-from .store import ICON_KINDS, count_unknown, excluded_kinds
+from .store import ICON_KINDS, count_unknown, excluded_kinds, judged_kinds
 
 RETAKEN = "[분석] 캡처 #{cid}은(는) 그 사이 다시 찍거나 버려서 건너뜁니다. 다시 찍은 것은 다음에 통계를 열 때 분석합니다."
 
@@ -80,10 +80,10 @@ def _note_unlearned(more, rec, rows, grid, cid, cells):
 
 
 def reread(store, image_dir, load_recognizer, made_at, now, log=print, stop=None):
-    """기준 모양을 만들기 전에 분석한 캡처에서 모름 칸(아이템이나 개수)만 한 번 다시 읽어, 새로 알게 된 것을 채운다.
+    """기준 모양을 만들기 전이나 지금의 읽는 방법(inventory.READ)이 생기기 전에 분석한 캡처에서 모름 칸(아이템이나 개수)만 한 번 다시 읽어, 새로 알게 된 것을 채운다.
     사용자의 편집이 살아 있는 칸과 이미 아는 칸은 건드리지 않는다(고쳤다가 되돌린 모름 칸은 다시 읽는다). 채우지 못한 칸은 모름 그대로다.
     made_at(칸 크기) -> 지금 쓰는 기준 모양을 만든 때(이 PC에서 만든 것이 없으면 None). 다시 본 캡처는 분석한 때(analyzed_at)를
-    now로 적어 두 번 보지 않는다. (다시 본 캡처 수, 채운 칸 수)."""
+    now로, 읽은 방법을 captures.judged에 적어 두 번 보지 않는다. (다시 본 캡처 수, 채운 칸 수)."""
     from . import vision
     from .marks import pick_item
 
@@ -91,7 +91,7 @@ def reread(store, image_dir, load_recognizer, made_at, now, log=print, stop=None
     for wid, cid, row, col, dx, dy, item in store.db.execute(
             "SELECT w.id, w.capture_id, w.row, w.col, w.dx, w.dy, w.item_id FROM rewards w JOIN captures c ON c.id = w.capture_id"
             " JOIN runs r ON r.id = c.run_id WHERE r.status = 'completed' AND c.source IS NULL AND c.analyzed_at IS NOT NULL"
-            " AND w.source IS NULL AND w.row >= 0 AND (w.item_id IS NULL OR w.count IS NULL)"):
+            " AND w.source IS NULL AND w.row >= 0 AND w.rows IS NULL AND (w.item_id IS NULL OR w.count IS NULL)"):
         if wid not in edited:
             todo.setdefault(cid, {})[row, col] = (wid, item)
     recognizers, more, done, filled = {}, {}, 0, 0
@@ -99,8 +99,9 @@ def reread(store, image_dir, load_recognizer, made_at, now, log=print, stop=None
         taken, image, g = store.capture_source(cid)
         grid = grid_from(g)
         made = made_at(grid.cell)
-        before = store.db.execute("SELECT analyzed_at FROM captures WHERE id=?", (cid,)).fetchone()[0]
-        if not made or before >= made:
+        before, judged, excluded = store.db.execute("SELECT analyzed_at, judged, excluded FROM captures WHERE id=?", (cid,)).fetchone()
+        judged = judged_kinds(judged, excluded)
+        if not made or (before >= made and READ in judged):
             continue
         if stop and stop():
             break
@@ -114,7 +115,7 @@ def reread(store, image_dir, load_recognizer, made_at, now, log=print, stop=None
         found = {}
         nameless = {at for at, (_, item) in cells.items() if item is None}
         shifts = store.db.execute("SELECT dx, dy FROM rewards WHERE capture_id=? AND source IS NULL AND item_id IS NOT NULL"
-                                  " AND row >= 0", (cid,)).fetchall()
+                                  " AND row >= 0 AND rows IS NULL", (cid,)).fetchall()
         for row, col, match in vision.scan(rows, grid, rec.matcher, 0, nameless, shifts) if nameless else ():
             candidates = rec.names.get(match.key, []) if match.key else []
             if candidates and match.key not in rec.excluded:
@@ -142,13 +143,14 @@ def reread(store, image_dir, load_recognizer, made_at, now, log=print, stop=None
                     got += store.db.execute("UPDATE rewards SET count=? WHERE id=? AND source IS NULL AND count IS NULL",
                                             (count, wid)).rowcount
                 filled += bool(got)
-            store.db.execute("UPDATE captures SET analyzed_at=?, unknown=? WHERE id=?", (now, count_unknown(store.db, cid), cid))
+            store.db.execute("UPDATE captures SET analyzed_at=?, unknown=?, judged=? WHERE id=?",
+                             (now, count_unknown(store.db, cid), ",".join(sorted(judged | {READ})), cid))
         done += 1
         _note_unlearned(more, rec, rows, grid, cid, unread)
     for cell, cells in more.items():
         marks_files.note_more(cell, cells)
     if done:
-        log(f"숫자를 익히기 전에 분석한 캡처 {done}개의 모름 칸을 다시 읽어 {filled}칸을 채웠습니다.")
+        log(f"전에 분석한 캡처 {done}개의 모름 칸을 다시 읽어 {filled}칸을 채웠습니다.")
     return done, filled
 
 
@@ -191,11 +193,44 @@ def recheck(store, image_dir, load_matcher, log=print, kinds=ICON_KINDS):
     return done, removed
 
 
+def recheck_multi(store, image_dir, params, matcher, names, log=print, empty_below=60.0):
+    """여러 칸짜리 시세 아이템을 알아보기 전에 분석한 캡처에서, 장비로 뺀 덩어리를 한 번 시세 아이콘과 견줘 그것이면 보상으로 옮긴다.
+    matcher: multicell.MultiMatcher. names: {아이콘 키: [아이템]}. 사용자가 손댄 칸은 그대로 둔다. (견준 캡처 수, 옮긴 개수).
+    empty_below: 설정 match의 값. 아이템과 겹쳐 없어지는 덩어리에서 아이템 밖에 남은 칸은, 비어 있지 않으면 새로 분석할 때처럼 모름으로 둔다."""
+    from . import vision
+    done = moved = 0
+    if matcher is None:
+        return done, moved
+    for t in store.unjudged((multicell.KIND,)):
+        boxes = [large.Box(row, col, rows, cols) for row, col, kind, rows, cols in t["excluded"] if kind == large.KIND]
+        items, full = [], ()
+        if boxes or t["cells"]:
+            try:
+                _, _, rows = read_png(os.path.join(image_dir, t["image"]))
+            except Exception:       # 없거나 깨진 파일. 견주지 않은 채로 둔다
+                continue
+            grid = grid_from(t["grid"])
+            gone = {at for b in boxes for at in large.cells_of(b)}
+            for box, match in multicell.pick(rows, grid, boxes, matcher, t["cells"], t["known"] - gone, t["named"])[1]:
+                item = names[match.key][0]
+                items.append({"row": box.row, "col": box.col, "rows": box.rows, "cols": box.cols, "item_id": item["id"],
+                              "category": item["category"], "name": item["ko"],
+                              "count": multicell.count_of(rows, grid, box, params.get("count"))})
+            if items:
+                full = [(r, c) for r, c in gone if vision.brightness(vision.cell_signature(rows, *grid.origin(c, r), grid.cell)) >= empty_below]
+            done += 1
+        moved += store.save_multi(t["id"], t["taken_at"], items, multicell.KIND, full)
+    if moved:
+        log(f"  장비로 뺐던 것 가운데 시세 항목에 있는 여러 칸짜리 아이템 {moved}개를 보상으로 옮겼습니다.")
+    return done, moved
+
+
 def recheck_large(store, image_dir, params, log=print):
-    """여러 칸짜리 아이템(장비)을 찾기 전에 분석한 캡처에서 한 번 찾아, 그 안의 모름 칸을 뺀다(large.find). 아이콘은 대조하지 않는다.
+    """여러 칸짜리 아이템(장비)을 지금 방법(large.judged)으로 찾기 전에 분석한 캡처에서 한 번 찾아, 그 안의 모름 칸을 뺀다(large.find). 아이콘은 대조하지 않는다.
     아는 칸의 보상 줄은 건드리지 않고(장비의 한 칸을 잘못 알아본 것이어도 --reanalyze로만 고쳐진다), 사용자가 고친 적이 있는 칸은 그대로 둔다.
     (다시 본 캡처 수, 찾은 덩어리 수)."""
-    todo = store.unjudged((large.KIND,))
+    kinds = large.judged(params)
+    todo = store.unjudged(kinds)
     if any(t["cells"] for t in todo):
         log(f"지난 캡처 {len(todo)}개에서 여러 칸짜리 아이템(장비)을 한 번 찾습니다.")
     done = found = 0
@@ -206,10 +241,11 @@ def recheck_large(store, image_dir, params, log=print):
                 _, _, rows = read_png(os.path.join(image_dir, t["image"]))
             except Exception:       # 없거나 깨진 파일. 가려 보지 않은 채로 둔다
                 continue
-            boxes = large.find(rows, grid_from(t["grid"]), params, t["known"], t["named"])
+            boxes = [b for b in large.find(rows, grid_from(t["grid"]), params, t["known"], t["named"])
+                     if not t["gone"] & set(large.cells_of(b))]     # 전에 찾아 뺀 것과 겹치면 두 번 빼지 않는다
             done += 1
         out = {t["cells"][at]: None for b in boxes for at in large.cells_of(b) if at in t["cells"]}
-        store.save_excluded(t["id"], t["taken_at"], out, (large.KIND,), [[b.row, b.col, large.KIND, b.rows, b.cols] for b in boxes])
+        store.save_excluded(t["id"], t["taken_at"], out, kinds, [[b.row, b.col, large.KIND, b.rows, b.cols] for b in boxes])
         found += len(boxes)
     if found:
         log(f"  장비 {found}개를 찾아 보상과 모름 칸에서 뺐습니다.")

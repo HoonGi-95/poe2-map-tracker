@@ -11,6 +11,7 @@ from tracker.grid import Grid, count_occupied
 from tracker.png import encode_png
 from tracker.store import excluded_kinds, judged_kinds
 
+from made_glyphs import MADE
 from test_edits import EditBase
 from test_rewards import cell
 
@@ -95,6 +96,60 @@ class Find(unittest.TestCase):
         self.assertIn("1행 2열부터 2x4칸", out.getvalue())
         self.assertIn("3-2 | 4-2: 폭", out.getvalue())
         self.assertIn("성긴 무리", out.getvalue())
+
+    COUNT = {"count": {"cell": 53, "checked": [53], "area": [0, 0, 46, 23], "ink_height": 11}}
+
+    @staticmethod
+    def belt():
+        """(1,1)과 (1,2)를 꽉 채운 두 칸짜리 하나(색이 왼쪽에서 오른쪽으로 이어지며 바뀐다)와, 떨어져 있는 한 칸짜리 하나."""
+        def part(side):
+            def shape(x, y):
+                return abs(y - .5) < .33 and (x > .1 if side == 0 else x < .9) and (lambda along: tuple(
+                    int(v * (.6 + .5 * along)) for v in (150, 110, 70)))((x + side) / 2)
+            return shape
+        return [(1, 1, part(0), F.BLUE, None), (1, 2, part(1), F.BLUE, None), (3, 3, "orb", F.BLUE, RED_ORB)]
+
+    def with_counts(self, items, numbers, known=(), black=0):
+        """items를 그리고 numbers의 칸에 지어낸 숫자를 찍어서 찾는다."""
+        grid = Grid(8.3, 8.6, PITCH, 6, 5)
+        rows = [bytearray(r) for r in F.picture(grid, items)]
+        for r, c in numbers:
+            x0, y0 = grid.origin(c, r)
+            for y, line in enumerate(MADE.glyphs["4"]):
+                for x, ch in enumerate(line):
+                    if ch in "#.":
+                        i = 4 * (x0 + 4 + x)
+                        rows[y0 + 4 + y][i:i + 3] = bytes((240, 240, 238) if ch == "#" else (black,) * 3)
+        return [tuple(b) for b in large.find([bytes(r) for r in rows], grid, self.COUNT, known)]
+
+    def test_full_two_cell_item_without_a_number(self):
+        """꽉 찬 두 칸(허리띠)은 다른 칸에 숫자가 또렷이 보이는 그림에서, 두 칸 모두 숫자가 없을 때만 하나로 본다."""
+        items = self.belt()
+        self.assertEqual(self.with_counts(items, [(3, 3)]), [(1, 1, 1, 2)])
+        self.assertEqual(self.with_counts(items, []), [])                       # 숫자가 보이는 칸이 없으면 알 수 없다
+        self.assertEqual(self.with_counts(items, [(3, 3)], black=40), [])       # 글자가 또렷하지 않은 화면
+        self.assertEqual(self.with_counts(items, [(3, 3), (1, 1)]), [])         # 한 칸에 숫자가 있다
+        self.assertEqual(self.with_counts(items, [(3, 3)], {(1, 2)}), [])       # 한 칸은 아는 아이템이다
+        self.assertEqual(find(items), [])
+
+    def test_neighbours_that_reach_the_edge_stay_single(self):
+        """숫자 없는 한 칸짜리 둘의 그림이 칸 가장자리까지 닿아도, 색이 경계에서 바뀌거나 그림이 같으면 한 장비로 보지 않는다."""
+        edge = F.EDGE_TO_EDGE
+        for other in ((190, 110, 60), RED_ORB):
+            items = [(1, 1, edge, F.BLUE, RED_ORB), (1, 2, edge, F.BLUE, other), (3, 3, "orb", F.BLUE, RED_ORB)]
+            self.assertEqual(self.with_counts(items, [(3, 3)]), [])
+
+    def test_unchecked_cell_size_does_not_look_for_numbers(self):
+        """실제 화면으로 확인하지 않은 칸 크기에서는 숫자가 없다는 것을 근거로 쓰지 않는다."""
+        items = self.belt()
+        self.COUNT = {"count": {**Find.COUNT["count"], "checked": [71]}}
+        self.assertEqual(self.with_counts(items, [(3, 3)]), [])
+
+    def test_single_cells_without_numbers_stay_single(self):
+        rnd = random.Random(4)
+        for bg in (F.BLUE, F.RED):
+            items = [(r, c, rnd.choice(("orb", "big", "square", "ring")), bg, rnd.choice((RED_ORB, GREEN_ORB))) for r in range(5) for c in range(6)]
+            self.assertEqual(self.with_counts(items, [(0, 0), (4, 5)]), [])
 
     def test_known_cell_inside_drops_the_box(self):
         items = [(0, 2, "helmet", F.BLUE, None)]
@@ -199,6 +254,15 @@ class Stored(EditBase):
         self.assertEqual(self.state(), ([(0, 0), (1, 3)], [self.STAFF], 2, "large,tablet,waystone"))
         os.remove(self.image)
         self.assertEqual(self.recheck(), (0, 0))
+
+    def test_capture_searched_the_old_way_is_looked_at_once_more(self):
+        """앞 버전이 이미 덩어리를 찾은 캡처도 지금 방법으로 한 번 더 본다. 전에 뺀 것을 두 번 빼지 않는다."""
+        self.analyze({})
+        params = Find.COUNT
+        look = lambda: analysis.recheck_large(self.store, self.world.image_dir, params, lambda *_: None)
+        self.assertEqual(look(), (1, 0))
+        self.assertEqual(self.state(), ([(0, 0), (1, 3)], [self.STAFF], 2, "large,large-plain"))
+        self.assertEqual(look(), (0, 0))
 
     def test_unreadable_image_is_left_for_later(self):
         self.analyze(None)

@@ -195,6 +195,8 @@ def banner_lines(status, icon_capture, empty=False):
     if status["last_run"]["captures"]:      # 캡처한 판에 다시 들어갔다 나옴: 앞 캡처의 것이 남아 있으면 두 번 세게 된다
         return (f"추가로 가져온 것이 있으면 캡처 · [{key}]",
                 "\n".join(filter(None, ("먼저 캡처한 것은 보관함에 넣은 뒤", click))))
+    if status["last_run"].get("died"):
+        return f"사망한 판 · 주운 것이 있으면 캡처 [{key}]", click
     return f"보상 캡처 · 인벤토리를 열고 [{key}]", click
 
 
@@ -206,9 +208,7 @@ def next_step(status, reminder_runs=0):
     캡처할 판이 있으면(그때는 캡처 띠) None."""
     if not status or not status["recording"] or status["in_map"] or capture_due(status):
         return None
-    keys, last = status["keys"], status.get("last_run")
-    if last and last["status"] == "died":
-        return "죽어서 돌아온 판 · 같은 맵에 다시 들어가면 이어집니다", "다른 맵에 가면 이 판은 기록에서 빠집니다"
+    keys = status["keys"]
     if reminder_runs and status["runs"] >= reminder_runs:
         return f"판 {status['runs']}개를 채웠습니다 · 묶음을 끝내려면 [{keys['toggle']}]", None
     register = keys["register"]
@@ -249,7 +249,8 @@ def quit_question(status):
     기록 중이라는 것만으로는 잃지 않는다. 잃는 것:
     - 맵 안이던 판: 다시 켤 때 끝을 몰라 중단으로 바뀐다(Store.abandon_unfinished. 캡처가 있으면 그 캡처 때로 되돌림).
     - 이번에 켠 뒤 끝나 아직 캡처하지 않은 판: 다시 켠 뒤에는 그 판에 캡처를 붙이지 않는다(Store.capture_target의 since).
-    - 죽어서 돌아온 판: 판 판정(RunTracker)은 메모리에만 있어, 다시 켠 뒤 같은 맵에 들어가면 새 판이 된다.
+    - 이번에 켠 뒤 죽어서 끝난 판(캡처했어도): 같은 맵에 다시 들어가면 그 판에 이어지는데, 판 판정(RunTracker)은 메모리에만 있어
+      다시 켠 뒤에는 새 판이 되고 앞 판은 사망으로 남는다. 다른 맵을 시작하기 전까지다(판정에 시간 제한이 없다).
     기록이 꺼져 있으면 기록하는 판이 없으므로 None. status: Actions.status()(또는 instance.saved_status)."""
     if not status or not status.get("recording"):
         return None
@@ -262,15 +263,16 @@ def quit_question(status):
             return (f"맵 안입니다({area}). 지금 끝내면 이 판은 마지막 캡처 때까지만 남고, "
                     "다시 들어간 뒤의 시간과 보상은 빠집니다.")
         return f"맵 안입니다({area}). 지금 끝내면 이 판은 끝을 알 수 없어 통계에서 빠집니다."
-    if last["status"] == "completed" and not last.get("captures"):
-        since = status.get("since")
-        if since and (last.get("ended_at") or "") < since:
-            return None     # 이번에 켜기 전에 끝난 판: 지금도 캡처를 붙일 수 없다(끝내도 달라지지 않음)
-        return (f"마지막 판({area})의 보상을 아직 캡처하지 않았습니다. 지금 끝내면 다시 켜도 이 판에는 캡처를 붙일 수 없어 "
-                "통계에서 빠집니다.")
-    if last["status"] == "died":
-        return f"마지막 판({area})은 죽어서 돌아온 판입니다. 지금 끝내면 같은 맵에 다시 들어가도 이 판에 이어지지 않습니다."
-    return None
+    since = status.get("since")
+    if last["status"] != "completed" or since and (last.get("ended_at") or "") < since:
+        return None     # 이번에 켜기 전에 끝난 판: 지금도 캡처를 붙이거나 이어 갈 수 없다(끝내도 달라지지 않음)
+    lost = []
+    if not last.get("captures"):
+        lost.append(f"마지막 판({area})의 보상을 아직 캡처하지 않았습니다. 지금 끝내면 다시 켜도 이 판에는 캡처를 붙일 수 없어 "
+                    "통계에서 빠집니다.")
+    if last.get("died"):
+        lost.append(("이 판은" if lost else f"마지막 판({area})은") + " 죽어서 끝난 판입니다. 지금 끝내면 같은 맵에 다시 들어가도 이어지지 않습니다.")
+    return " ".join(lost) or None
 
 
 def quit_popup(question, seconds):
@@ -484,6 +486,8 @@ def now_box(status, reminder_runs, empty=False):
     if capture_due(status):
         if last["captures"]:        # 캡처한 뒤 같은 맵에 다시 들어갔다 옴
             return NOW, "더 얻은 것이 있으면 캡처하세요", f"먼저 캡처한 것은 보관함에 넣은 뒤 · {keys['capture']}"
+        if last.get("died"):
+            return NOW, "사망한 판 · 주운 것이 있으면 캡처", f"인벤토리를 열고 {keys['capture']}"
         return NOW, "보상을 캡처하세요", f"인벤토리를 열고 {keys['capture']}"
     if capture_empty(status):       # 다시 캡처하지 않은 채 넘어감. 정말 얻은 것이 없는 판일 수도 있다
         return CHECK, "아이템 없이 캡처됨", f"인벤토리를 열고 다시 캡처하면 바뀝니다 · {keys['capture']}"
@@ -494,8 +498,6 @@ def now_box(status, reminder_runs, empty=False):
         return OK, "캡처됨" + (f" · {occupied}칸" if occupied is not None else ""), next_waystone(status)
     if state == "completed":        # capture_due가 아니고 캡처도 없음: 이번에 켜기 전에 끝난 판
         return IDLE, "앞 판은 캡처할 수 없습니다", "프로그램을 켜기 전에 끝난 판입니다. 다음 맵부터 캡처하세요"
-    if state == "died":
-        return IDLE, "죽어서 돌아온 판", "같은 맵에 다시 들어가면 이어집니다. 다른 맵에 가면 기록에서 빠집니다"
     if not status.get("recorded") and status["tablets"] < status["slots"]:
         return (IDLE, f"서판을 등록하세요 · {status['tablets']}/{status['slots']}",
                 f"서판에 마우스를 올리고 {keys['register']}. 없으면 그대로 맵으로")
@@ -522,7 +524,7 @@ def head(status):
 
 def sub_line(status, fits=lambda text: len(text) <= 36):
     """머리줄 아래의 작은 글 한 줄. 판 수는 방금 돈 판까지 센다: 맵 안 "4판째", 나와서 캡처하기 전 "4판(캡처 전)", 캡처하면 "4판".
-    죽어서 돌아온 판과 이제 캡처할 수 없는 판(켜기 전에 끝남)은 기록에 들지 않으므로 세지 않는다.
+    이제 캡처할 수 없는 판(켜기 전에 끝남)은 기록에 들지 않으므로 세지 않는다.
     기록이 꺼져 있으면 빈 글(줄을 숨긴다). 묶음에 이름이 있으면 앞에 붙인다. 한 줄에 안 들어가면(fits(글)) 번호를 빼고, 그래도 넘치면
     이름을 줄인다(판 수와 서판 수는 늘 보이게)."""
     if not status["recording"]:

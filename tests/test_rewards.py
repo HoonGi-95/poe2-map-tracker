@@ -34,7 +34,7 @@ class Game:
     def __init__(self, store):
         self.store = store
         self.parser = LogParser(["^: .*사망"])
-        self.tracker = RunTracker(["Map"], ["Hideout"], 120, store.update, store.insert, store.delete)
+        self.tracker = RunTracker(["Map"], ["Hideout"], 120, store.update, store.insert)
 
     def play(self, *lines):
         for line in lines:
@@ -228,10 +228,10 @@ class Capturing(Base):
         self.assertEqual(self.world.actions.capture(), FAIL)
         self.assertEqual((self.world.grabs, self.world.sounds), (0, [FAIL]))
 
-    def test_death_return_is_not_a_target(self):
+    def test_death_return_is_a_target(self):
         self.game.play(area("20:00:00", "MapCrypt", 1), death("20:01:00"), area("20:01:05", "HideoutTwisted", 1))
-        self.assertEqual(self.world.actions.capture(), FAIL)
-        self.assertEqual(self.world.grabs, 0)
+        self.assertEqual(self.world.actions.capture(), OK)
+        self.assertEqual(self.world.grabs, 1)
 
     def test_failed_grab_is_not_retried(self):
         self.game.run("20:00:00", "20:05:00", "MapCrypt", 1)
@@ -648,6 +648,7 @@ class WatchStaysLight(unittest.TestCase):
         out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True).stdout
         for heavy in ("tracker.vision", "tracker.marks", "tracker.inventory", "tracker.gamedata",
                       "tracker.analysis", "tracker.report", "tracker.pricing", "tracker.itemtext", "tracker.large",
+                      "tracker.multicell",
                       "tracker.gridfind", "tracker.gridpicker"):
             self.assertNotIn(heavy, out)
         self.assertIn("tracker.clipboard", out)     # 확인: 불러오기는 되었다

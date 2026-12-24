@@ -16,6 +16,8 @@ max_cols x max_rows 안이면 아이템 하나로 본다. 바탕색이 파란지
   거의 비었는데(바탕색 비율 sparse 이상) 아이콘이 칸 경계를 넘는 칸은 한 칸짜리일 수 없으므로, 창·활의 가는 부분을 다른
   아이템으로 잘못 알아본 것으로 본다. 사용자가 아이템을 정한 칸(named)은 언제나 지킨다.
 - 아이콘이 꽉 찬 두 칸(바탕색 비율이 dense 아래)은 넓게 이어져야 하고, 두 칸의 그림이 같으면(같은 아이템 두 개) 잇지 않는다.
+  다만 두 칸이 모두 개수 숫자가 없는 칸(plain)이면 가늘게 이어져도 되고 두 칸짜리(허리띠)로도 본다. 쌓이는 아이템에는 1개여도
+  숫자가 있고, 실제 캡처에서 이웃한 한 칸짜리 아이템 305쌍은 하나도 경계를 건너 이어지지 않았다.
 - 바탕색이 아주 많은 칸(sparse 이상)끼리 모인 무리는 따로 본다(_sparse_boxes): 창처럼 가는 그림은 이음이 가늘거나 색이 달라
   위 기준에 못 미친다. 무리를 직사각형들로 나누는 방법을 모두 따져, 어느 방법으로도 그 자리에 한 칸짜리가 생기지 않는 직사각형만 받아들인다.
 - 이어진 칸들이 너무 크면 약한 이음부터 끊어 본다. 모든 칸이 알맞은 직사각형으로 나뉠 때만 받아들인다.
@@ -26,7 +28,10 @@ max_cols x max_rows 안이면 아이템 하나로 본다. 바탕색이 파란지
 from collections import namedtuple
 from itertools import islice
 
+from . import marks
+
 KIND = "large"          # captures.excluded의 종류
+PLAIN = "large-plain"   # captures.judged에 KIND와 함께 남긴다: 숫자가 없는 칸까지 가려서 찾았다
 DEFAULTS = {
     "backgrounds": [[2, 2, 29], [43, 2, 2]],    # 아이템이 놓인 칸의 바탕색(r, g, b)
     "empty": [4, 4, 4],     # 빈 칸의 색
@@ -39,11 +44,13 @@ DEFAULTS = {
     "dense": 0.6,           # 두 칸의 바탕색 비율이 모두 이보다 적으면 min_cross_dense를 쓴다(두 칸짜리면 덩어리로 보지 않는다)
     "min_cross_dense": 0.3,
     "color_gap": 120,       # 건너간 양쪽의 평균 색 차이(r+g+b)가 이보다 크면 잇지 않는다
+    "max_step": 1.2,       # 숫자 없는 꽉 찬 두 칸: 경계를 건널 때의 색 변화가 둘레의 이 배보다 크면 다른 그림이다
     "same_icon": 45,        # 꽉 찬 두 칸의 평균 색 차이(r+g+b)가 이보다 작으면 같은 그림
     "max_sparse": 16,       # 성긴 칸의 무리가 이보다 크면 따지지 않는다
     "max_tilings": 200,     # 나누는 방법이 이보다 많으면 확실하지 않은 것으로 본다
     "max_cols": 2,
     "max_rows": 4,
+    "count": None,          # 개수 숫자의 자리 {"cell", "checked", "area", "ink_height"}. 없으면 숫자가 없는 칸을 가리지 않는다
 }
 BASE = 53                   # 아래 픽셀 수를 정한 칸 크기
 THIN = 2                    # 성긴 칸끼리는 이만큼(px)만 건너도 이어진 것으로 본다. 1px은 잡음일 수 있다
@@ -56,11 +63,37 @@ def cells_of(box):
     return [(r, c) for r in range(box.row, box.row + box.rows) for c in range(box.col, box.col + box.cols)]
 
 
+def judged(params):
+    """이 설정으로 찾으면 captures.judged에 남길 것."""
+    return {KIND, PLAIN} if params.get("count") else {KIND}
+
+
+def numbered(rows, grid, spec, cells):
+    """cells 가운데 개수 숫자가 또렷이 보이는 칸들. spec: 설정의 count. 실제 화면으로 확인한 칸 크기(spec의 checked)가 아니면 빈 집합."""
+    if not spec or not marks.checked(spec.get("checked"), grid.cell):
+        return set()
+    s = grid.cell / spec["cell"]
+    x0, y0, x1, y1 = (round(v * s) for v in spec["area"])
+    out = set()
+    for r, c in cells:
+        x, y = grid.origin(c, r)
+        if marks.crisp_area(rows, x + x0, y + y0, x1 - x0, y1 - y0, spec["ink_height"] * s):
+            out.add((r, c))
+    return out
+
+
+def _plain(rows, grid, spec, cells):
+    """cells 가운데 개수 숫자가 확실히 없는 칸들. 이 그림의 다른 칸에서 숫자가 또렷이 보일 때만 안다(아니면 빈 집합)."""
+    seen = numbered(rows, grid, spec, cells)
+    return set(cells) - seen if seen else set()
+
+
 class _Look:
     """그림 한 장에서 칸의 바탕색 비율과 이웃 칸의 이어짐을 잰다."""
 
     def __init__(self, rows, grid, p):
         self.rows, self.grid, self.p, self.cell = rows, grid, p, grid.cell
+        self.plain = set()      # 숫자가 없는 칸들(find가 정한다)
         self.height, self.width = len(rows), len(rows[0]) // 4 if rows else 0
         self.edge = max(1, round(EDGE * self.cell / BASE))
         self.reach = max(2, round(REACH * self.cell / BASE))
@@ -193,13 +226,34 @@ class _Look:
         width, gap = self.measure(a, b)
         if not width:
             return "끊김"
-        dense = self.share[a] < self.p["dense"] and self.share[b] < self.p["dense"]
+        dense = self.share[a] < self.p["dense"] and self.share[b] < self.p["dense"] and not {a, b} <= self.plain
         need = max(3, self.p["min_cross_dense" if dense else "min_cross"] * self.cell)
         if not thin and width < need:
             return f"좁음(기준 {need:.1f})"
         if gap > self.p["color_gap"]:
             return "색 다름"
         return "같은 그림" if not thin and dense and self._same(a, b) else ""
+
+    def continues(self, a, b):
+        """a와 그 오른쪽 또는 아래 칸 b의 그림이 경계에서 끊기지 않고 이어지는지: 경계를 건널 때의 색 변화가 그 둘레의 변화보다
+        뚜렷이 크지 않다(max_step). 가장자리까지 닿은 두 그림은 경계에서 색이 바뀐다. 그림이 같은 두 칸도 이어진 것이 아니다."""
+        if self._same(a, b):
+            return False
+        bg, tol, far = self.backgrounds[self.kind[a]], self.p["tolerance"], self.reach + self.edge
+        x0, y0 = self.grid.origin(b[1], b[0])
+        beside = a[0] == b[0]
+
+        def at(s, t):
+            return (4 * (x0 + s), self.rows[y0 + t]) if beside else (4 * (x0 + t), self.rows[y0 + s])
+        across = [t for t in range(self.edge, self.cell - self.edge) if not any(self._is(*at(s, t), bg, tol) for s in (-1, 0))]
+
+        def step(s):
+            pairs = [(at(s - 1, t), at(s, t)) for t in across]
+            return sum(abs(p[i + ch] - q[j + ch]) for (i, p), (j, q) in pairs for ch in range(3)) / len(pairs)
+        if not across:
+            return False
+        around = [step(s) for s in range(-far, far + 1) if s not in (0, 1)]
+        return (step(0) + step(1)) / 2 <= self.p["max_step"] * sum(around) / len(around)
 
     @staticmethod
     def _gap(one, two):
@@ -288,6 +342,7 @@ def find(rows, grid, params=None, known=(), named=(), log=None):
     named: 사용자가 아이템을 정한 칸들. log: 판정 과정을 받을 함수."""
     p = {**DEFAULTS, **(params or {})}
     look, known, named = _Look(rows, grid, p), set(known) | set(named), set(named)
+    look.plain = _plain(rows, grid, p["count"], look.kind) - known
     links = {}
     for a in look.kind:
         for b in ((a[0], a[1] + 1), (a[0] + 1, a[1])):
@@ -339,7 +394,8 @@ def find(rows, grid, params=None, known=(), named=(), log=None):
         box = Box(r0, c0, max(r for r, _ in group) - r0 + 1, max(c for _, c in group) - c0 + 1)
         kind = look.kind[next(iter(group))]
         if fits(box):
-            if len(cells_of(box)) == 2 and all(look.share[at] < p["dense"] for at in group):
+            if len(cells_of(box)) == 2 and all(look.share[at] < p["dense"] for at in group) and not (
+                    group <= look.plain and look.continues(*sorted(group))):
                 return None     # 꽉 찬 두 칸은 가장자리에 닿는 한 칸짜리 둘일 수 있다
             return [box] if joined(box, group, kind) else None
         weakest = min(inside.values())

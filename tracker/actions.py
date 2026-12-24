@@ -268,9 +268,9 @@ class Actions:
             self.on_event({"type": "answered"})
 
     def _recorded(self):
-        """열린 묶음에 기록된 판들(진행 중 포함). 죽어서 돌아온 판은 잃은 판이라 세지 않는다."""
+        """열린 묶음에 기록된 판들(진행 중, 죽어서 끝난 판 포함)."""
         bid = self.store.open_batch()
-        return [r for r in self.store.batch_runs(bid) if r["status"] != "died"] if bid else []
+        return self.store.batch_runs(bid) if bid else []
 
     def _more_to_capture(self):
         """마지막 판을 캡처한 뒤 같은 맵에 다시 들어갔다 왔는데 그 뒤로 캡처하지 않았는지. 앞 캡처가 있어 판은 빠지지 않는다."""

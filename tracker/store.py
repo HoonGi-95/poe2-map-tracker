@@ -23,7 +23,7 @@
 
 - 캡처에 찍힌 경로석·서판(들고 다니는 것)과 주얼은 보상에도 모름 칸에도 넣지 않는다(사용자 결정 2026-12-22, 23). 뺀 칸은
   captures.excluded에 자리와 종류만 남긴다. 여러 칸짜리 아이템(장비)도 직사각형 하나로 같은 곳에 남긴다.
-- 어느 종류까지 가려 봤는지는 captures.judged에 남긴다(아이콘을 받기 전에 분석한 캡처, 나중에 생긴 종류). 가려 보지 않은
+- 어느 종류까지 가려 봤는지(와 글자를 읽은 방법, inventory.READ·large.PLAIN)는 captures.judged에 남긴다(아이콘을 받기 전에 분석한 캡처, 나중에 생긴 종류). 가려 보지 않은
   종류가 있으면 stats가 모름 칸만 한 번 다시 본다(analysis.recheck, recheck_large).
 
 서판·경로석 (사용자가 Ctrl+C로 복사한 텍스트를 등록 키로 등록)
@@ -48,8 +48,9 @@
 import json
 import os
 import sqlite3
+from datetime import datetime
 
-from .runs import ACTIVE, COMPLETED, DIED
+from .runs import ACTIVE, COMPLETED
 
 SKIPPED = "skipped"     # 캡처 없이 지나간 완료 판
 
@@ -72,6 +73,7 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS runs_identity ON runs (area, seed, started_at);
+CREATE INDEX IF NOT EXISTS runs_left_died ON runs (id) WHERE status = 'died';   -- 옛 버전이 쓴 줄을 열 때마다 찾는다(보통 비어 있음)
 CREATE TABLE IF NOT EXISTS state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL     -- watch가 읽은 로그 위치와 진행 중인 판(JSON)
@@ -155,6 +157,8 @@ COLUMNS = {
         ("waystone_info", "TEXT"),  # 경로석 해석 결과(JSON). 원문에서 다시 만들 수 있다
         ("master", "TEXT"),         # 판이 시작될 때의 아틀라스 대가(설정 atlas_masters의 id). NULL이면 모름
         ("source", "TEXT"),         # 위와 같다. 손으로 고친 판은 로그를 다시 읽어도 바꾸지 않는다
+        ("died", "INTEGER"),        # 죽어서 끝난 판이면 1, 아니면 0. NULL은 이 칸이 생기기 전의 판(그때는 죽은 판을 지웠다)
+        ("death_rated", "INTEGER"),     # 1이면 사망률에 넣는 판(죽은 판을 기록하기 시작한 뒤에 시작한 판, rates_deaths). 그 밖은 NULL
     ],
     "captures": [
         ("run_ended_at", "TEXT"),
@@ -164,6 +168,8 @@ COLUMNS = {
     ],
     "rewards": [
         ("source", "TEXT"),         # 'manual'(손으로 추가), 'edited'(손으로 고침). 다시 분석해도 덮어쓰지 않는다
+        ("rows", "INTEGER"),        # 여러 칸짜리 시세 아이템이 차지한 행 수와 열 수((row, col)이 첫 칸). NULL이면 한 칸
+        ("cols", "INTEGER"),
     ],
 }
 
@@ -173,6 +179,16 @@ CAPTURE_COLUMNS = "id, run_id, run_ended_at, taken_at, image, grid, occupied, an
 def run_ident(area, seed, started_at):
     """판의 정체(같은 판인지 가리는 값). 손으로 지운 판을 로그를 다시 읽어도 되살리지 않는 데 쓴다."""
     return f"{area}|{seed}|{started_at}"
+
+
+DEATHS_SINCE = "deaths_since"       # state 표의 키: 이 기록에서 죽은 판을 남기기 시작한 시각
+
+
+def rates_deaths(db, started_at):
+    """그때 시작한 판을 사망률에 넣는지(runs.death_rated에 넣을 값): 넣으면 1, 이 기능 전의 판이면 None.
+    그때의 판은 산 판과 죽은 판이 고르게 남아 있지 않아 로그를 다시 읽거나 손으로 고쳐도 넣지 않는다."""
+    row = db.execute("SELECT value FROM state WHERE key=?", (DEATHS_SINCE,)).fetchone()
+    return 1 if row and started_at >= row[0] else None
 
 
 def count_unknown(db, capture_id):
@@ -206,6 +222,11 @@ def excluded_area(entry):
     """excluded의 한 줄이 차지한 칸들 {(행, 열)}."""
     row, col, _, rows, cols = [*entry, 1, 1][:5] if len(entry) < 5 else entry[:5]
     return {(r, c) for r in range(row, row + rows) for c in range(col, col + cols)}
+
+
+def reward_area(row, col, rows=None, cols=None):
+    """보상 한 줄이 차지한 칸들 {(행, 열)}."""
+    return {(r, c) for r in range(row, row + (rows or 1)) for c in range(col, col + (cols or 1))}
 
 
 def judged_kinds(judged, excluded):
@@ -250,6 +271,17 @@ class Store:
                 f"INSERT INTO captures_new ({CAPTURE_COLUMNS}) SELECT {CAPTURE_COLUMNS} FROM captures;"
                 "DROP TABLE captures; ALTER TABLE captures_new RENAME TO captures;"
                 "CREATE INDEX IF NOT EXISTS captures_run ON captures (run_id);")
+        # 옛 버전은 죽어서 돌아온 판을 status='died'로 두었다가 지웠다. 남아 있는 것은 사망 표시로 옮긴다. 옛 버전을 다시 켜면
+        # 또 생기므로 열 때마다 본다(runs_left_died 색인이라 없으면 바로 끝나고, 없으면 쓰지 않는다)
+        if self.db.execute("SELECT 1 FROM runs WHERE status = 'died' LIMIT 1").fetchone():
+            self.db.execute(
+                "UPDATE runs SET died=1, status=CASE WHEN id IN (SELECT run_id FROM captures) THEN ? ELSE ? END"
+                " WHERE status = 'died'", (COMPLETED, SKIPPED))
+        if not self.db.execute("SELECT 1 FROM state WHERE key=?", (DEATHS_SINCE,)).fetchone():
+            # 죽은 판을 기록하기 시작한 때. 판이 없는 새 기록이면 빈 글(모든 판이 그 뒤다)
+            old = self.db.execute("SELECT 1 FROM runs LIMIT 1").fetchone()
+            self.db.execute("INSERT OR IGNORE INTO state (key, value) VALUES (?, ?)",
+                            (DEATHS_SINCE, datetime.now().isoformat(sep=" ", timespec="seconds") if old else ""))
         self.db.commit()
 
     # ---- 묶음
@@ -338,8 +370,6 @@ class Store:
             "SELECT COUNT(*) FROM runs WHERE batch_id=? AND status=?", (bid, ACTIVE)).fetchone()[0]
         if active:
             raise Busy("맵 안에 있는 판이 있습니다. 은신처에서 누르세요.")
-        # 죽어서 돌아온 판(died)은 닫은 뒤의 이벤트로 이어질 수 없으므로 잃은 판으로 보고 지운다(요구사항 2, 리뷰 #15)
-        self._drop_died("batch_id = ?", (bid,))
         skipped = self._skip_uncaptured(bid)
         self.db.execute("UPDATE batches SET closed_at=? WHERE id=?", (now, bid))
         self.db.commit()
@@ -392,10 +422,10 @@ class Store:
             waystone = self._take_pending_waystone(ts)
         # 그 밖(--replay로 다시 읽는 지난 판)은 그 묶음에 넣기만 하고 다른 판은 건드리지 않는다
         cur = self.db.execute(
-            "INSERT INTO runs (batch_id, area, seed, level, started_at, status, waystone, waystone_info, master)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO runs (batch_id, area, seed, level, started_at, status, waystone, waystone_info, master, died, death_rated)"
+            " VALUES (?,?,?,?,?,?,?,?,?,0,?)",
             (run.batch_id, run.area, run.seed, run.level, ts, run.status,
-             waystone and waystone["text"], waystone and waystone["info"], master),
+             waystone and waystone["text"], waystone and waystone["info"], master, rates_deaths(self.db, ts)),
         )
         run.id = cur.lastrowid
         self.db.commit()
@@ -423,37 +453,22 @@ class Store:
         # 캡처가 없어 뺀 판은 로그를 다시 읽어도(--replay) 그대로 둔다. 뒤에 다른 판이 시작된 판이라
         # 실제 플레이에서는 다시 열릴 일이 없다. 손으로 고친 판(source)도 그대로 둔다(손 편집이 우선).
         self.db.execute(
-            "UPDATE runs SET ended_at=?, seconds=?, deaths=?,"
+            "UPDATE runs SET ended_at=?, seconds=?, deaths=?, died=?,"
             " status=CASE WHEN status=? THEN status ELSE ? END WHERE id=? AND source IS NULL",
             (
                 run.ended_at.isoformat(sep=" ") if run.ended_at else None,
-                run.seconds, run.deaths, SKIPPED, run.status, run.id,
+                run.seconds, run.deaths, int(run.died), SKIPPED, run.status, run.id,
             ),
         )
-        self.db.commit()
-
-    def _drop_died(self, where, args):
-        """조건에 맞는 died 판을 지운다(캡처가 붙은 판은 남긴다). 지운 수."""
-        cur = self.db.execute(
-            "DELETE FROM runs WHERE status=? AND id NOT IN (SELECT run_id FROM captures) AND " + where,
-            (DIED,) + tuple(args))
-        return cur.rowcount
-
-    def drop_lost_died(self):
-        """열린 묶음이 아닌 곳에 남은 died 판을 지운다(watch를 켤 때). 그 판은 더 이어질 수 없다: 닫힌 묶음의 판은
-        이어 가지 않고, 프로그램을 다시 켜면 지난 판의 상태도 잇지 않는다. 기록을 끌 때 지우기 전의 옛 기록이나
-        --replay로 다시 넣은 판이 여기에 해당한다. 지운 수."""
-        n = self._drop_died("batch_id IN (SELECT id FROM batches WHERE league IS ? AND id IS NOT ?)",
-                            (self.league, self.open_batch()))
-        self.db.commit()
-        return n
-
-    def delete(self, run):
-        """죽어서 잃은 판을 지운다. 캡처가 붙어 있으면(드묾) 지우지 않는다.
-        묶음을 닫은 뒤에 맵을 잃었다고 알게 된 판도 지운다(닫힌 묶음의 died 판은 어차피 이어질 수 없다)."""
-        if run.id is None:
-            return
-        self.db.execute("DELETE FROM runs WHERE id=? AND id NOT IN (SELECT run_id FROM captures)", (run.id,))
+        if run.status == COMPLETED:
+            # 로그를 다시 읽어 끼워 넣은 지난 판(묶음이 닫혔거나 뒤에 판이 있음)은 캡처할 길이 없다: 캡처 없이 지나간 판으로 둔다.
+            # 지금 막 끝난 판은 열린 묶음의 마지막 판이라 여기에 걸리지 않는다
+            self.db.execute(
+                "UPDATE runs SET status=? WHERE id=? AND status=? AND source IS NULL"
+                " AND NOT EXISTS (SELECT 1 FROM captures c WHERE c.run_id = runs.id)"
+                " AND (EXISTS (SELECT 1 FROM batches b WHERE b.id = runs.batch_id AND b.closed_at IS NOT NULL)"
+                "  OR EXISTS (SELECT 1 FROM runs r WHERE r.batch_id = runs.batch_id AND r.started_at > runs.started_at))",
+                (SKIPPED, run.id, COMPLETED))
         self.db.commit()
 
     # ---- 캡처
@@ -472,16 +487,16 @@ class Store:
         return cur.rowcount
 
     def batch_runs(self, bid):
-        """묶음의 기록된 판들(시작 순): [{id, area, area_name, started_at, ended_at, status, captures, occupied, captured_end}].
+        """묶음의 기록된 판들(시작 순): [{id, area, area_name, started_at, ended_at, status, captures, occupied, captured_end, died}].
         occupied는 마지막 캡처의 아이템 칸 수, captured_end는 마지막 캡처를 찍은 귀환의 판 종료 시각(캡처가 없으면 None).
         captured_end가 ended_at과 다르면 캡처한 뒤 같은 맵에 다시 들어갔다 와서 아직 캡처하지 않은 것이다."""
         rows = self.db.execute(
             f"SELECT runs.id, runs.area, {AREA_NAME}, runs.started_at, runs.ended_at, runs.status, COUNT(c.id),"
             " (SELECT occupied FROM captures WHERE run_id = runs.id ORDER BY id DESC LIMIT 1),"
-            " (SELECT run_ended_at FROM captures WHERE run_id = runs.id ORDER BY id DESC LIMIT 1)"
+            " (SELECT run_ended_at FROM captures WHERE run_id = runs.id ORDER BY id DESC LIMIT 1), COALESCE(runs.died, 0)"
             " FROM runs LEFT JOIN captures c ON c.run_id = runs.id WHERE runs.batch_id=?"
             " GROUP BY runs.id ORDER BY runs.started_at, runs.id", (bid,)).fetchall()
-        keys = ("id", "area", "area_name", "started_at", "ended_at", "status", "captures", "occupied", "captured_end")
+        keys = ("id", "area", "area_name", "started_at", "ended_at", "status", "captures", "occupied", "captured_end", "died")
         return [dict(zip(keys, row)) for row in rows]
 
     def batch_summary(self, bid):
@@ -512,7 +527,7 @@ class Store:
         if status == ACTIVE:
             raise Busy("맵 안에 있습니다. 은신처로 돌아온 뒤 누르세요.")
         if status != COMPLETED:
-            raise NoTarget("보상을 붙일 판이 없습니다(가장 최근 판이 죽어서 돌아왔거나 중단된 판).")
+            raise NoTarget("보상을 붙일 판이 없습니다(가장 최근 판이 중단된 판).")
         if since and (ended_at or "") < since:
             raise NoTarget("프로그램을 켜기 전에 끝난 판입니다. 꺼져 있던 동안 다른 판을 돌았을 수 있어 붙이지 않습니다. "
                            "다음 판부터 캡처하세요.")
@@ -613,10 +628,10 @@ class Store:
 
     def unjudged(self, kinds=ICON_KINDS):
         """분석했지만 뺄 종류 kinds 중 가려 보지 않은 것이 있는 캡처(완료 판)
-        [dict(id, taken_at, image, grid, cells, shifts, known, named)].
+        [dict(id, taken_at, image, grid, cells, shifts, known, named, gone, excluded)].
         cells: 다시 볼 모름 칸 {(행, 열): 보상 줄 id}. 아이템을 모르고, 분석에서 온 그대로이고, 사용자가 고친 적이 없는 칸만.
         shifts: 알아본 칸들이 옮겨 간 양(vision.scan의 shifts). known: 한 칸짜리로 아는 칸들(아이템을 아는 칸, 이미 뺀 칸).
-        named: 그중 사용자가 아이템을 정한 칸들."""
+        named: 그중 사용자가 아이템을 정한 칸들. gone: 이미 뺀 칸들. excluded: 뺀 것(excluded_list)."""
         out = {}
         for cid, taken, image, grid, excluded, judged in self.db.execute(
                 "SELECT c.id, c.taken_at, c.image, c.grid, c.excluded, c.judged FROM captures c JOIN runs r ON r.id = c.run_id"
@@ -624,18 +639,19 @@ class Store:
                 " ORDER BY c.id", (COMPLETED,)):
             if set(kinds) <= judged_kinds(judged, excluded):
                 continue
+            gone = {at for e in excluded_list(excluded) for at in excluded_area(e)}
             out[cid] = {"id": cid, "taken_at": taken, "image": image, "grid": json.loads(grid), "cells": {}, "shifts": [],
-                        "named": self.named_cells(cid), "known": {at for e in excluded_list(excluded) for at in excluded_area(e)}}
+                        "named": self.named_cells(cid), "known": set(gone), "gone": gone, "excluded": excluded_list(excluded)}
         if not out:
             return []
         edited = self._edited_rewards()
-        for wid, cid, row, col, dx, dy, item, source in self.db.execute(
-                "SELECT id, capture_id, row, col, dx, dy, item_id, source FROM rewards WHERE row >= 0"):
+        for wid, cid, row, col, dx, dy, item, source, rows, cols in self.db.execute(
+                "SELECT id, capture_id, row, col, dx, dy, item_id, source, rows, cols FROM rewards WHERE row >= 0"):
             if cid not in out:
                 continue
             if item is not None:
-                out[cid]["known"].add((row, col))
-                if source is None:
+                out[cid]["known"] |= reward_area(row, col, rows, cols)
+                if source is None and not rows:
                     out[cid]["shifts"].append((dx, dy))
             elif source is None and wid not in edited:
                 out[cid]["cells"][row, col] = wid
@@ -660,6 +676,65 @@ class Store:
                 count_unknown(self.db, capture_id), capture_id))
         return len(gone)
 
+    def _touched(self, capture_id):
+        """그 캡처에서 사용자가 손댄 칸들: 추가하거나 고친 줄의 칸과 지운 줄의 칸(여러 칸짜리면 차지한 칸 모두)."""
+        out = set()
+        for row, col, rows, cols in self.db.execute(
+                "SELECT row, col, rows, cols FROM rewards WHERE capture_id=? AND source IS NOT NULL", (capture_id,)):
+            out |= reward_area(row, col, rows, cols)
+        for ident, data in self.db.execute("SELECT ident, data FROM trash WHERE kind='rewards' AND ident LIKE ?", (f"{capture_id}|%",)):
+            row, col = (int(x) for x in ident.split("|")[1:])
+            gone = json.loads(data)
+            out |= reward_area(row, col, gone.get("rows"), gone.get("cols"))
+        return out
+
+    def _added_by_hand(self, capture_id):
+        """그 캡처의 판에 사용자가 손으로 추가한 아이템들 {(분류, id)}. 여러 칸짜리는 프로그램이 알아보기 전에 이렇게 적었을 수 있다."""
+        return set(self.db.execute(
+            "SELECT w.category, w.item_id FROM rewards w JOIN captures c ON c.id = w.capture_id"
+            " WHERE c.run_id=(SELECT run_id FROM captures WHERE id=?) AND w.source='manual' AND w.item_id IS NOT NULL", (capture_id,)))
+
+    def save_multi(self, capture_id, taken_at, items, kind, full=()):
+        """지난 캡처에서 장비로 뺐던 덩어리 가운데 여러 칸짜리 시세 아이템으로 알아본 것을 보상 줄로 옮긴다. 옮긴 수.
+        items: [dict(row, col, rows, cols, item_id, category, name, count)]. kind: captures.judged에 남길 것.
+        사용자가 손댄 칸이나 아는 아이템의 칸이 들었으면 두고, 사용자가 같은 아이템을 그 캡처의 판에 손으로 추가해 두었으면
+        두 번 세지 않게 두지 않는다. 옮긴 아이템과 겹치는 덩어리는 없앤다. full: 뺀 칸 가운데 비어 있지 않은 칸들. 없앤 덩어리의 남은
+        칸이 여기 들면 모름 줄로 둔다(새로 분석한 것과 같게)."""
+        with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            now = self.db.execute("SELECT excluded, judged FROM captures WHERE id=? AND taken_at=? AND analyzed_at IS NOT NULL",
+                                  (capture_id, taken_at)).fetchone()
+            if now is None or kind in judged_kinds(now[1], now[0]):
+                return 0
+            entries, moved = json.loads(now[0]) if now[0] else [], 0
+            keep = self._touched(capture_id)
+            for row, col, rows, cols in self.db.execute(
+                    "SELECT row, col, rows, cols FROM rewards WHERE capture_id=? AND item_id IS NOT NULL AND row >= 0", (capture_id,)):
+                keep |= reward_area(row, col, rows, cols)
+            by_hand, taken = self._added_by_hand(capture_id), set()
+            for it in items:
+                area = reward_area(it["row"], it["col"], it["rows"], it["cols"])
+                if area & keep or (it["category"], it["item_id"]) in by_hand:
+                    continue
+                taken |= area
+                self.db.executemany("DELETE FROM rewards WHERE capture_id=? AND row=? AND col=? AND source IS NULL AND item_id IS NULL",
+                                    [(capture_id, *at) for at in area])
+                self.db.execute("INSERT INTO rewards (capture_id, row, col, item_id, category, name, count, rows, cols)"
+                                " VALUES (?,?,?,?,?,?,?,?,?)",
+                                (capture_id, *(it[k] for k in ("row", "col", "item_id", "category", "name", "count", "rows", "cols"))))
+                moved += 1
+            left = {at for e in entries if excluded_area(e) & taken for at in excluded_area(e)} - taken - keep
+            entries = [e for e in entries if not excluded_area(e) & taken]
+            left -= {at for e in entries for at in excluded_area(e)}
+            for row, col in sorted(left & set(full)):
+                if not self.db.execute("SELECT 1 FROM rewards WHERE capture_id=? AND row=? AND col=?", (capture_id, row, col)).fetchone():
+                    self.db.execute("INSERT INTO rewards (capture_id, row, col) VALUES (?,?,?)", (capture_id, row, col))
+            self.db.execute("UPDATE captures SET excluded=?, judged=?, unknown=? WHERE id=?", (
+                None if now[0] is None else json.dumps(entries), ",".join(sorted(judged_kinds(now[1], now[0]) | {kind})),
+                count_unknown(self.db, capture_id), capture_id))
+        return moved
+
     def save_rewards(self, capture_id, cells, analyzed_at, excluded=None, judged=None, taken_at=None):
         """분석 결과로 그 캡처의 보상을 바꾼다. cells: [dict(row, col, dx, dy, item_id, category, name, count, guess)].
         모름 칸 수를 돌려준다.
@@ -683,10 +758,12 @@ class Store:
         """save_rewards의 쓰기(그 트랜잭션 안에서)."""
         if judged is None:
             judged = ICON_KINDS if excluded is not None else ()
-        kept = {(r, c) for r, c in self.db.execute(
-            "SELECT row, col FROM rewards WHERE capture_id=? AND source IS NOT NULL", (capture_id,))}
-        kept |= {tuple(int(x) for x in ident.split("|")[1:]) for (ident,) in self.db.execute(
-            "SELECT ident FROM trash WHERE kind='rewards' AND ident LIKE ?", (f"{capture_id}|%",))}
+        kept = self._touched(capture_id)
+        by_hand = self._added_by_hand(capture_id)
+        twice = [c for c in cells if (c.get("rows") or 1) * (c.get("cols") or 1) > 1 and (c["category"], c["item_id"]) in by_hand]
+        if twice:       # 손으로 추가해 둔 여러 칸짜리는 두 번 세지 않는다. 전처럼 뺀 것으로 남긴다(save_multi와 같게)
+            cells = [c for c in cells if c not in twice]
+            excluded = [*(excluded or ()), *([c["row"], c["col"], "large", c["rows"], c["cols"]] for c in twice)]
         hold = []
         if excluded:
             out = {at for e in excluded for at in excluded_area(e)}
@@ -698,14 +775,14 @@ class Store:
                     hold.append(wid)
                     kept.add((r, c))
             excluded = [e for e in excluded if not excluded_area(e) <= kept]
-        cells = [c for c in cells if (c["row"], c["col"]) not in kept]
+        cells = [c for c in cells if not reward_area(c["row"], c["col"], c.get("rows"), c.get("cols")) & kept]
         self.db.execute("DELETE FROM rewards WHERE capture_id=? AND source IS NULL"
                         f" AND id NOT IN ({', '.join('?' * len(hold))})", (capture_id, *hold))
         self.db.executemany(
-            "INSERT INTO rewards (capture_id, row, col, dx, dy, item_id, category, name, count, guess)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO rewards (capture_id, row, col, dx, dy, item_id, category, name, count, guess, rows, cols)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             [(capture_id, c["row"], c["col"], c["dx"], c["dy"], c["item_id"], c["category"], c["name"],
-              c["count"], c["guess"]) for c in cells])
+              c["count"], c["guess"], c.get("rows"), c.get("cols")) for c in cells])
         unknown = count_unknown(self.db, capture_id)
         self.db.execute("UPDATE captures SET analyzed_at=?, unknown=?, excluded=?, judged=? WHERE id=?",
                         (analyzed_at, unknown, None if excluded is None else json.dumps(excluded),

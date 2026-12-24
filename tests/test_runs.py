@@ -4,7 +4,7 @@ import unittest
 
 from tracker.__main__ import follow, start_offset
 from tracker.parser import LogParser
-from tracker.runs import RunTracker, COMPLETED, DIED, ACTIVE, ABANDONED
+from tracker.runs import RunTracker, COMPLETED, ACTIVE, ABANDONED
 from tracker.store import Store
 
 P = "2026/12/04 {} 1 abc [{} Client 1] {}"
@@ -21,7 +21,7 @@ def death(t):
 def session(store, lines, snap=None):
     """watch를 한 번 켠 것과 같다. 새 RunTracker로 줄을 처리하고 끝난 시점의 상태를 돌려준다."""
     parser = LogParser(["^: .*사망"])
-    tracker = RunTracker(["Map"], ["Hideout"], 120, store.update, store.insert, store.delete)
+    tracker = RunTracker(["Map"], ["Hideout"], 120, store.update, store.insert)
     if snap:
         tracker.restore(snap)
     for line in lines:
@@ -53,7 +53,7 @@ def play(lines, excluded=()):
         runs.append(run)
 
     parser = LogParser(["^: .*사망", "^: .*has been slain"])
-    tracker = RunTracker(["Map"], ["Hideout"], 120, store.update, on_new, store.delete, excluded)
+    tracker = RunTracker(["Map"], ["Hideout"], 120, store.update, on_new, excluded)
     for line in lines:
         ev = parser.parse(line)
         if ev:
@@ -76,10 +76,10 @@ class RunRules(unittest.TestCase):
             death("20:02:00"),
             area("20:02:05", "HideoutTwisted", 1),
         ])
-        self.assertEqual([r.status for r in runs], [DIED])
-        self.assertEqual([r[6] for r in rows(store)], [DIED])   # 아직 같은 맵에 돌아갈 수 있다
+        self.assertEqual([(r.status, r.died) for r in runs], [(COMPLETED, True)])
+        self.assertEqual(store.db.execute("SELECT status, died FROM runs").fetchall(), [(COMPLETED, 1)])
 
-    def test_lost_map_after_death_is_not_recorded(self):
+    def test_lost_map_after_death_stays_marked(self):
         runs, store = play([
             area("20:00:00", "MapCrypt", 111),
             death("20:02:00"),
@@ -87,8 +87,9 @@ class RunRules(unittest.TestCase):
             area("20:03:00", "MapAugury", 222),
             area("20:06:00", "HideoutTwisted", 1),
         ])
-        self.assertEqual([r.status for r in runs], [DIED, COMPLETED])
-        self.assertEqual([(r[1], r[6]) for r in rows(store)], [("MapAugury", COMPLETED)])
+        self.assertEqual([(r.status, r.died) for r in runs], [(COMPLETED, True), (COMPLETED, False)])
+        self.assertEqual(store.db.execute("SELECT area, status, died, seconds FROM runs ORDER BY id").fetchall(),
+                         [("MapCrypt", "skipped", 1, 125.0), ("MapAugury", COMPLETED, 0, 180.0)])    # 캡처하지 않은 앞 판은 뺀 판
 
     def test_death_then_reenter_same_map_continues(self):
         runs, _ = play([
@@ -100,7 +101,7 @@ class RunRules(unittest.TestCase):
         ])
         self.assertEqual(len(runs), 1)
         self.assertEqual(runs[0].status, COMPLETED)
-        self.assertEqual(runs[0].deaths, 1)
+        self.assertEqual((runs[0].deaths, runs[0].died), (1, False))    # 살아서 끝냈다
         self.assertEqual(runs[0].seconds, 125 + 120)  # 은신처 1분 제외
 
     def test_checkpoint_revive_then_finish_is_completion(self):
@@ -214,7 +215,8 @@ class Recording(unittest.TestCase):
         store = recording()
         snap = session(store, [area("20:00:00", "MapCrypt", 111), death("20:02:00")])
         session(store, [area("20:02:05", "HideoutTwisted", 1)], snap)
-        self.assertEqual(rows(store)[0][4:], (125.0, 1, DIED))
+        self.assertEqual(rows(store)[0][4:], (125.0, 1, COMPLETED))
+        self.assertEqual(store.db.execute("SELECT died FROM runs").fetchone(), (1,))
 
 
 class Replay(unittest.TestCase):

@@ -28,6 +28,9 @@ class Island(Base):
     def wait_waystone(self):
         self.store.register_waystone("가짜", WAY, "2099-01-02 09:30:00")
 
+    def died(self):
+        return [d for (d,) in self.store.db.execute("SELECT died FROM runs ORDER BY id")]
+
     def runs(self):
         return self.store.db.execute(
             "SELECT area, status, CAST(seconds AS INTEGER) FROM runs ORDER BY id").fetchall()
@@ -58,11 +61,11 @@ class Island(Base):
 
     def test_dying_on_an_island(self):
         self.feed(area("10:00:00", ISLAND, 7), death("10:02:00"), area("10:02:10", "HideoutX"))
-        self.assertEqual(self.runs(), [(ISLAND, "died", 130)])
+        self.assertEqual((self.runs(), self.died()), ([(ISLAND, "completed", 130)], [1]))
         self.feed(area("10:03:00", ISLAND, 7), area("10:04:00", "HideoutX"))
-        self.assertEqual(self.runs(), [(ISLAND, "completed", 190)])
+        self.assertEqual((self.runs(), self.died()), ([(ISLAND, "completed", 190)], [0]))
         self.feed(area("10:05:00", OTHER, 9), death("10:06:00"), area("10:06:10", "HideoutX"), area("10:07:00", "MapA"))
-        self.assertEqual([r[0] for r in self.runs()], [ISLAND, "MapA"])     # 죽어서 잃은 섬은 지운다
+        self.assertEqual(([r[0] for r in self.runs()], self.died()), ([ISLAND, OTHER, "MapA"], [0, 1, 0]))     # 죽어서 끝난 섬도 남는다
 
     def test_uncounted_area_is_told_once_while_a_waystone_waits(self):
         self.feed(area("10:00:00", "FakePlace_A"))

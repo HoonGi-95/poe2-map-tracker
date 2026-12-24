@@ -5,7 +5,7 @@
  * app.js가 넣을 자리(ctx.slot)와 이미 읽은 응답을 준다(추가로 읽지 않는다).
  * - 기록의 묶음 목록 아래(batches): 묶음 추가. 카드마다 묶음 삭제
  * - 기록의 [묶음 고치기](batch): 판 추가, 서판 붙이기·떼기, 묶음 삭제. 판 줄마다 판 삭제
- * - 기록의 [캡처 화면과 고치기](run): 맵 시간 고치기, 다른 묶음으로 옮기기, 판 삭제, 보상 줄 추가·개수·아이템 정하기·삭제
+ * - 기록의 [캡처 화면과 고치기](run): 맵 시간 고치기, 사망 표시, 다른 묶음으로 옮기기, 판 삭제, 보상 줄 추가·개수·아이템 정하기·삭제
  * - 정리할 것(todo): 최근에 고친 것과 되돌리기
  * 목록 카드·줄 끝의 [삭제]는 app.js가 그릴 때 window.TrackerEdit.rowAction(view, res, ctx)로 받는다.
  * 지우기는 한 번 묻는다(화면 안의 대화 상자). 묶음 지우기만 두 번 묻는다(2026-12-11, deleteBatch).
@@ -75,7 +75,7 @@
     }
     const ok = h("button", { type: "submit", class: `btn${opts.danger ? " btn-danger" : ""}`, value: "ok", text: opts.ok || "확인" });
     const cancel = h("button", { type: "button", class: "btn btn-quiet", text: "취소" });
-    body.push(err, h("div", { class: "dialog-actions" }, cancel, ok));
+    body.push(err, h("div", { class: "dialog-actions" }, opts.view ? null : cancel, ok));     // 보기만 하는 창에는 취소할 것이 없다
     form.append(...body);
     box.append(form);
     document.body.append(box);
@@ -119,7 +119,8 @@
       box.showModal();
       // 지우기는 [취소]에 초점(Enter만 눌러서 지나가지 않게). 입력 칸이 있는 지우기(묶음 번호 넣기)는 그 칸에
       const first = form.querySelector(opts.danger && !(opts.fields || []).length ? "button.btn-quiet" : "input, select, textarea");
-      if (first) first.focus();
+      if (opts.view) ok.focus({ preventScroll: true });
+      else if (first) first.focus();
     });
   }
 
@@ -318,14 +319,15 @@
     const slot = ctx.slot;
     if (b.status === "open") { slot.append(lockedNote(OPEN_NOTE)); return; }
     const addRun = button("판 추가", () => dialog("판 추가", {
-      text: "캡처 없이 손으로 판을 넣습니다(완료 판, '손으로 추가'로 보입니다). 보상은 추가한 판의 [캡처 화면과 고치기]에서 넣습니다. 죽어서 잃은 판은 넣지 않습니다.",
+      text: "캡처 없이 손으로 판을 넣습니다(완료 판, '손으로 추가'로 보입니다). 보상은 추가한 판의 [캡처 화면과 고치기]에서 넣습니다.",
       ok: "추가",
       fields: [
         { name: "area", label: "맵 이름" },
         { name: "started_at", label: "시작 시각", value: stamp(b.started_at), placeholder: "YYYY-MM-DD HH:MM" },
         { name: "seconds", label: "맵 안에 있던 시간", placeholder: "분:초 (예: 5:30) 또는 초", hint: "맵 안에 있던 시간만" },
+        { name: "died", label: "끝난 방식", options: [["", "살아서 나옴"], ["1", "사망"]] },
       ],
-      submit: (v) => call("run.add", { batch: b.id, area: v.area, started_at: v.started_at, seconds: toSeconds(v.seconds) },
+      submit: (v) => call("run.add", { batch: b.id, area: v.area, started_at: v.started_at, seconds: toSeconds(v.seconds), died: v.died === "1" },
         (r) => { ctx.open("run"); return `#/run/${r.run}`; }),
     }));
     const attach = button("서판 붙이기", () => attachTablet(res));
@@ -375,6 +377,9 @@
     });
   }
 
+  // 사망 표시를 켜고 끈다: 누르면 바로(되돌리기는 알림 줄)
+  const diedButton = (r) => button(r.died ? "사망 표시 지우기" : "사망으로 표시", () => call("run.died", { run: r.id, died: !r.died }));
+
   function runView(res) {
     const r = res.run;
     const { slot, rewards, batch, siblings } = ctx;
@@ -406,7 +411,7 @@
         pick.disabled = pick.disabled || on;
         return pick;
       }));
-    slot.append(bar(secs, move, del, masters));
+    slot.append(bar(secs, move, diedButton(r), del, masters));
     if (r.status === "completed" && res.rewards) rewards.append(rewardsBlock(res));
   }
 
@@ -456,7 +461,7 @@
       h("tbody", null, rows.map((w) => h("tr", null,
         h("td", null, rewardName(w)),
         h("td", { class: "num", text: w.count === null ? "모름" : ctx.fmt.int(w.count) }),
-        h("td", { class: "muted small nowrap", title: "캡처에서 보상을 읽는 영역의 행·열", text: w.row >= 0 ? `${w.row + 1}행 ${w.col + 1}열` : "-" }),
+        h("td", { class: "muted small nowrap", title: "캡처에서 보상을 읽는 영역의 행·열", text: w.row >= 0 ? `${w.row + 1}행 ${w.col + 1}열${(w.rows || 1) * (w.cols || 1) > 1 ? ` (${w.cols}x${w.rows}칸)` : ""}` : "-" }),
         h("td", null, w.source === "manual" ? h("span", { class: "tag edited", text: "손으로 추가" }) : w.source === "edited" ? h("span", { class: "tag edited", text: "수정됨" }) : null),
         h("td", { class: "edit-actions" },
           button(w.item_id ? "아이템 바꾸기" : "아이템 정하기", () => dialog(w.item_id ? "아이템 바꾸기" : "알아보지 못한 칸의 아이템 정하기", {
@@ -503,7 +508,7 @@
       })))) : h("p", { class: "muted", text: "고친 기록이 없습니다." });
     return dialog("편집 기록", {
       text: "최근 것부터 200개. 나중에 고친 것부터 되돌려야 하는 경우가 있습니다(같은 것을 두 번 고쳤을 때).",
-      ok: "닫기", extra: () => list, submit: async () => null,
+      ok: "닫기", view: true, extra: () => list, submit: async () => null,
     });
   }
 
@@ -603,9 +608,19 @@
     },
     /** 편집 서버가 응답하는지(꺼졌으면 다른 화면도 고치기 단추를 내놓지 않는다) */
     alive: () => alive,
+    /** 다른 화면이 쓰는 대화 상자(위 dialog). 화면을 그린 뒤(decorate)에만 */
+    dialog: (title, opts) => dialog(title, opts),
     /** 고친 뒤의 알림 줄. editId가 있으면 [되돌리기](되돌린 뒤 지금 화면을 다시 그린다) */
     notify(text, editId) {
       if (ctx) showToast(text, editId);
+    },
+    /** [사망] 목록의 한 줄(deaths-view.js)에 붙일 단추들. 사망한 판만 온다 */
+    deathActions(r, c) {
+      ctx = c;
+      if (!api()) return [];
+      const undied = diedButton(Object.assign({}, r, { died: true }));
+      undied.setAttribute("aria-label", `${r.area_name || r.area} 사망 표시 지우기`);
+      return [undied, rowButton(`${r.area_name || r.area} 판 삭제`, () => deleteRun(r, null))];
     },
     /** 고른 묶음의 제목 옆 [이름 바꾸기]. 붙이지 않을 화면이면 null */
     nameButton(b, c) {

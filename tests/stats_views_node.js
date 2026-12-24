@@ -8,7 +8,7 @@ const fs = require("fs"), vm = require("vm"), path = require("path");
 const { boot } = require("./fake_dom.js");
 
 const [WEB, SITE, BID, OPEN_BID] = [process.argv[2], process.argv[3], Number(process.argv[4]), Number(process.argv[5])];
-const FILES = ["api.js", "edit.js", "options-view.js", "unknown-view.js", "glyphs-view.js", "app.js"];
+const FILES = ["api.js", "edit.js", "options-view.js", "unknown-view.js", "glyphs-view.js", "regex-view.js", "deaths-view.js", "app.js"];
 const tick = (n) => new Promise((r) => setTimeout(r, n || 0));
 async function settle() { for (let i = 0; i < 15; i++) await tick(); }
 
@@ -181,13 +181,13 @@ async function teachRun(out) {
   const cells = texts.map((s, i) => ({ capture_id: 1, row: 0, col: i, shapes: [...s].map(Number), box: [3, 4, 20, 15] }));
   const status = { setting_cell: 53, missing: [53], waiting: 7, without: [], pending: 0, more: null,
     cells: [{ cell: 53, captures: 7, waiting: 7, source: null, made_at: null, setting: true, without: false }] };
-  const start = async (make, work) => {
+  const start = async (make, work, asked = cells) => {
     const posts = [];
     const fetch = async (url, init) => {
       const p = new URL(url).pathname;
       let body = p === "/api/leagues" ? Object.assign({}, site.data.leagues, { marks: status }) : p === "/api/marks" ? status
-        : p === "/api/marks/cells" ? { cell: 53, scanned: 1, unreadable: 0, cells, answers: [], learned: [], source: null, waiting: 7,
-          captures: { 1: { image_url: "/x.png", width: 400, height: 200, grid: { x: 0, y: 0, pitch: 53, cols: 6, rows: 1 } } } }
+        : p === "/api/marks/cells" ? { cell: 53, scanned: 1, unreadable: 0, cells: asked, wide: [], answers: [], learned: [], source: null, waiting: 7,
+          captures: Object.fromEntries(asked.map((c) => [c.capture_id, { image_url: "/x.png", width: 400, height: 200, grid: { x: 0, y: 0, pitch: 53, cols: 6, rows: 1 } }])) }
           : p === "/api/marks/work" ? work : p === "/api/batches" ? site.data.batches[site.data.leagues.current] : {};
       if (p === "/api/marks/make") { posts.push(JSON.parse(init.body)); body = make(posts.length); }
       return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) };
@@ -229,6 +229,22 @@ async function teachRun(out) {
   await m.press("여기까지만 하고 계산하기");
   t.early = m.posts[0].answers;
   t.inMap = m.stage();
+
+  // 7이 캡처에 없고, 한 자리에만 나온 이름 없는 모양(숫자가 아닌 조각)이 많다. 21과 22는 같은 아이템이 캡처마다 같은 자리에 있는 것
+  const words = ["1023", "4568", "91", "9", "4568", "1023"];
+  const noisy = words.map((s, i) => ({ capture_id: 1, row: 0, col: i, shapes: [...s].map(Number), box: [3, 4, 20, 15] }))
+    .concat([...Array(9).keys()].map((i) => ({ capture_id: 1 + i, row: 1, col: Math.min(i, 5), shapes: [20 + Math.min(i, 5)], box: [3, 4, 9, 15] })));
+  const no7 = await start(() => Object.assign({}, saved, { missing: ["7"] }), { state: "done", captures: 7, again: 0 }, noisy);
+  t.promised = no7.stage();
+  await no7.press("시작하기");
+  t.noisy = [];
+  while (one(no7.win, "#teach-input") && !no7.posts.length && t.noisy.length < 30) {
+    const img = one(no7.win, ".teach .glyph-crop img").style.props;
+    const row = Math.round(-parseFloat(img.top) / 6 / 53), col = Math.round(-parseFloat(img.left) / 6 / 53);
+    t.noisy.push(row ? "-" : words[col]);
+    if (row) await no7.press("숫자가 없거나 잘 안 보여요"); else await type(no7, words[col]);
+  }
+  t.noisyDone = no7.stage();
 }
 
 // 최고·최저와 평균: 묶음 목록만 바꿔 가며 요약과 기록을 본다. rates: [묶음 번호, 시간당 div(null이면 판 없음), 기록 중]
@@ -257,6 +273,136 @@ async function rankRun(out) {
     got.cards = all(win, ".bcard").map(text);
     out.ranks[name] = got;
   }
+}
+
+// 시세: 받은 때가 분류마다 다를 때와 아직 받지 않은 분류가 있을 때
+async function priceRun(out) {
+  const site = readSite(), cur = site.data.leagues.current;
+  const old = site.data.batches[cur].prices, cats = [...new Set(site.batches[BID].batch.items.map((i) => i.category))];
+  const at = (from, to, more) => Object.assign({}, old, { from, to }, more);
+  const cases = {
+    same: at("2026-12-25 00:19:40", "2026-12-25 00:20:10"),
+    hours: at("2026-12-25 09:10:00", "2026-12-25 14:20:00"),
+    days: at("2026-12-23 21:10:00", "2026-12-25 00:20:00"),
+    missing: at("2026-12-25 00:20:00", "2026-12-25 00:20:00", { missing_categories: [cats[0]] }),
+    failed: at("2026-12-25 00:20:00", "2026-12-25 00:20:00", { missing_categories: [cats[0]], error: "network down" }),
+    none: at(null, null, { state: "none", missing_categories: cats }),
+  };
+  out.prices = {};
+  for (const [name, prices] of Object.entries(cases)) {
+    const lost = (i) => prices.missing_categories.includes(i.category);
+    const fetch = async (url) => {
+      const p = new URL(url).pathname, d = site.batches[BID].batch;
+      const body = p === "/api/leagues" ? site.data.leagues : p === "/api/batches" ? Object.assign({}, site.data.batches[cur], { prices })
+        : /^\/api\/batches\//.test(p) ? Object.assign({}, d, { prices, items: d.items.map((i) => (lost(i) ? Object.assign({}, i, { unit_divine: null, unit_chaos: null, divine: null, chaos: null }) : i)) }) : null;
+      return { ok: !!body, status: body ? 200 : 404, json: async () => JSON.parse(JSON.stringify(body || { error: "없음" })) };
+    };
+    const win = boot(WEB, FILES, { token: "t0k", fetch, origin: "http://127.0.0.1:9/", hash: `#/batch/${BID}` });
+    await settle();
+    openFold(win, "items");
+    out.prices[name] = { label: text(one(win, "#basis summary")), more: all(win, "#basis li").map(text), items: text(one(win, '[data-fold="items"]')),
+      told: all(win, '[data-fold="items"] td span').filter((s) => text(s) === "시세 없음").map((s) => s.getAttribute("title")) };
+  }
+}
+
+// 다른 리그: 기록이 있는 다른 리그가 있을 때만 요약 맨 아래에. 보기 전용 창(편집 기록)의 단추
+async function leagueRun(out) {
+  const site = readSite(), cur = site.data.leagues.current, base = site.data.batches[cur];
+  const cases = { one: [{ name: cur, batches: 6 }], empty: [{ name: cur, batches: 6 }, { name: "빈 리그", batches: 0 }],
+    two: [{ name: cur, batches: 6 }, { name: "지난 리그", batches: 2 }], fresh: [{ name: cur, batches: 0 }, { name: "지난 리그", batches: 2 }] };
+  out.leagues = {};
+  for (const [name, leagues] of Object.entries(cases)) {
+    const asked = [];
+    const fetch = async (url) => {
+      const u = new URL(url), p = u.pathname, lg = u.searchParams.get("league") || cur;
+      if (p === "/api/batches") asked.push(lg);
+      const body = p === "/api/leagues" ? Object.assign({}, site.data.leagues, { leagues }) : p === "/api/batches" ? Object.assign({}, base, { league: lg, batches: name === "fresh" && lg === cur ? [] : base.batches })
+        : p === "/api/options" ? site.options.leagues[cur] : p === "/api/edits" ? { edits: [{ id: 1, at: "2026-12-10 10:00:00", op: "run.delete", summary: "판 삭제", undone_at: null }] } : p === "/api/ping" ? { ok: true } : p === "/api/regexes" ? { items: [] } : null;
+      return { ok: !!body, status: body ? 200 : 404, json: async () => JSON.parse(JSON.stringify(body || { error: "없음" })) };
+    };
+    const win = boot(WEB, FILES, { token: "t0k", fetch, origin: "http://127.0.0.1:9/", hash: "#/" });
+    await settle();
+    const got = out.leagues[name] = { links: all(win, ".other-leagues a").map((a) => [text(a), a.getAttribute("href")]), last: one(win, "#main").lastChild.className || null,
+      select: all(win, "header select").length, note: one(win, "#league-note").hidden, body: text(one(win, "#main")) };
+    if (name !== "two") continue;
+    await press(button(one(win, ".edit-foot"), "편집 기록"));
+    got.log = all(win, "dialog .dialog-actions button").map(text);
+    await press(button(one(win, "dialog"), "닫기"));
+    got.closed = all(win, "dialog").length;
+    await go(win, got.links[0][1]);
+    got.there = { asked: asked[asked.length - 1], note: text(one(win, "#league-note")), hidden: one(win, "#league-note").hidden, menu: all(win, "#tabs a").map((a) => a.getAttribute("href")), links: all(win, ".other-leagues a").length };
+    await go(win, all(win, "#tabs a").find((a) => a.getAttribute("data-view") === "regex").getAttribute("href"));
+    got.regexNote = [win.location.hash, one(win, "#league-note").hidden];
+    await go(win, "#/");
+    got.back = one(win, "#league-note").hidden;
+  }
+}
+
+// 정규식: 편집 서버와 읽기 전용. 클립보드는 가짜
+async function regexRun(out) {
+  const site = readSite(), cur = site.data.leagues.current;
+  let items = [{ id: 1, kind: "tablet", name: "<b>이름</b> 가", text: '"가|나: [0-9]"' }, { id: 2, kind: "waystone", name: "이름 나", text: "다" }];
+  const posts = [], copied = [];
+  const fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (init && init.method === "POST" && p === "/api/regexes") { posts.push(JSON.parse(init.body)); if (posts[posts.length - 1].text === "틀림") return { ok: false, status: 409, json: async () => ({ error: "안 됩니다" }) }; }
+    const body = p === "/api/leagues" ? site.data.leagues : p === "/api/batches" ? site.data.batches[cur] : p === "/api/regexes" ? { items, message: "했습니다." } : p === "/api/ping" ? { ok: true } : null;
+    return { ok: !!body, status: body ? 200 : 404, json: async () => JSON.parse(JSON.stringify(body || { error: "없음" })) };
+  };
+  const win = boot(WEB, FILES, { token: "t0k", fetch, origin: "http://127.0.0.1:9/", hash: "#/regex" });
+  win.navigator = Object.assign({}, win.navigator, { clipboard: { writeText: async (t) => { copied.push(t); } } });
+  await settle();
+  const got = out.regex = { menu: menu(win), rows: all(win, ".rx-row").map(text), before: copied.length };
+  await press(button(one(win, ".rx-row"), "복사"));
+  got.copied = copied.slice();
+  got.said = text(one(win, ".rx-said"));
+  await press(button(one(win, ".rx-tools"), "추가"));
+  one(win, "#edit-f-text").value = "틀림";
+  await press(button(one(win, "dialog"), "추가"));
+  got.error = text(one(win, "dialog .form-error"));
+  one(win, "#edit-f-text").value = "라";
+  await press(button(one(win, "dialog"), "추가"));
+  got.closed = all(win, "dialog").length;
+  await press(button(one(win, ".rx-tools"), "여러 줄 한꺼번에 넣기"));
+  one(win, "#edit-f-lines").value = "가\t나";
+  await press(button(one(win, "dialog"), "넣기"));
+  await press(button(all(win, ".rx-row")[1], "▲"));
+  await press(button(all(win, ".rx-row")[1], "삭제"));
+  await press(button(one(win, "dialog"), "지우기"));
+  got.posts = posts;
+  items = [];
+  await go(win, "#/");
+  await go(win, "#/regex");
+  got.empty = text(one(win, "#main"));
+}
+
+// 사망: 정적 화면과 편집 서버
+async function deathsRun(out) {
+  const stat = boot(SITE, ["data.js", ...FILES.filter((f) => fs.existsSync(path.join(SITE, f)))], { hash: "#/deaths" });
+  await settle();
+  out.deaths = { menu: menu(stat), text: text(one(stat, "#main")), rows: all(stat, ".death").map(text) };
+  const site = readSite(), cur = site.data.leagues.current;
+  const stone = { tier: 3, rarity: "가짜", name: null, summary: [["가", "1"]], mods: ["<b>나</b> 5%"] };
+  const base = { batch_id: 1, batch_name: null, area: "MapQ", area_name: "예시", level: 80, started_at: "2026-12-25 10:00:00", ended_at: "2026-12-25 10:03:00", seconds: 180, master: null, source: null, tablets: ["서판 가"] };
+  const count = (runs, died) => ({ runs, died, revived: 1, rate: died / runs, few: runs < 10 });
+  const body = { league: cur, min_runs: 10, old_runs: 7, masters: [], all: count(20, 2), waystone: count(12, 1), no_waystone: count(8, 1),
+    options: [Object.assign(count(12, 1), { label: "나 #%", ranges: [[5, 9]] }), Object.assign(count(2, 1), { label: "다", ranges: [] })],
+    deaths: [Object.assign({}, base, { id: 9, number: 2, batch_open: false, waystone_info: stone, old: false, state: "counted" }), Object.assign({}, base, { id: 8, number: 1, batch_open: true, waystone_info: null, old: true, state: "unanalyzed" })] };
+  const posts = [];
+  const fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (init && init.method === "POST" && p === "/api/edit") posts.push(JSON.parse(init.body));
+    const res = p === "/api/leagues" ? site.data.leagues : p === "/api/batches" ? site.data.batches[cur] : p === "/api/deaths" ? body : p === "/api/ping" ? { ok: true } : p === "/api/edit" ? { edit: 1, message: "했습니다.", batches: [1] } : null;
+    return { ok: !!res, status: res ? 200 : 404, json: async () => JSON.parse(JSON.stringify(res || { error: "없음" })) };
+  };
+  const win = boot(WEB, FILES, { token: "t0k", fetch, origin: "http://127.0.0.1:9/", hash: "#/deaths" });
+  await settle();
+  out.deathsEdit = { text: text(one(win, "#main")), rows: all(win, ".death").map(text) };
+  await press(button(one(win, ".death"), "사망 표시 지우기"));
+  await press(button(one(win, ".death"), "삭제"));
+  out.deathsEdit.asked = text(one(win, "dialog"));
+  await press(button(one(win, "dialog"), "지우기"));
+  out.deathsEdit.posts = posts;
 }
 
 // 묶음 이름: 이름을 붙인 묶음이 보이는 곳마다. 이름은 글자로만 들어가야 한다(꺾쇠를 넣어 본다)
@@ -420,6 +566,10 @@ async function httpRun(out) {
   await httpRun(out);
   await rankRun(out);
   await nameRun(out);
+  await priceRun(out);
+  await leagueRun(out);
+  await regexRun(out);
+  await deathsRun(out);
   await learnRun(out);
   await teachRun(out);
   console.log(JSON.stringify(out));

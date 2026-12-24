@@ -1,6 +1,6 @@
 /* 옵션 비교 화면(#/options, #/options/<리그>). 읽기만 한다. 데이터는 window.TrackerAPI.options(api.js)로만 얻는다.
  *
- * window.TrackerViews.options로 등록한다(app.js 머리의 "다른 화면 붙이기"). 메뉴, 주소, 리그 고르기는 app.js가 맡고,
+ * window.TrackerViews.options로 등록한다(app.js 머리의 "다른 화면 붙이기"). 메뉴, 주소, 보고 있는 리그는 app.js가 맡고,
  * render(ctx)가 이 화면을 그린다. highlights(res, fmt)는 요약 화면의 카드 둘에 넣을 옵션을 고른다. 화면에 넣는 글자는 모두
  * textContent로 넣는다(옵션 문구는 사용자가 복사한 글에서 나온 것이라 HTML로 해석하지 않는다).
  *

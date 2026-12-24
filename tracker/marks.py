@@ -26,6 +26,9 @@ from . import marks_parts
 INK_MIN = 110       # 글자 획: 가장 어두운 채널이 이 이상(흰색~밝은 회색)
 INK_SPREAD = 70     # 글자 획: 채널 사이 차이가 이 이하(색이 없음)
 DARK_MAX = 60       # 글자 테두리: 가장 밝은 채널이 이 이하
+CRISP_SPREAD = 4    # 또렷한 획: 채널 사이 차이가 이 이하(게임은 글자를 무채색으로 그린다. 실제 1080p 캡처에서 0~2)
+CRISP_DARK = 8      # 또렷한 테두리: 가장 밝은 채널이 이 이하(실제 1080p 캡처에서 0)
+CRISP_HEIGHT = 8    # 획의 높이가 이보다 낮으면(칸 40px 아래) 획이 한두 픽셀이라 테두리로 가리지 못한다. 또렷한 픽셀만으로 보지 않는다
 HUE_INK_MIN = 150   # 색 있는 글자(쓸 수 없는 아이템의 빨간 표시 등): 가장 밝은 채널이 이 이상
 STRICT = 0.12       # 글자 하나가 맞았다고 볼 최대 어긋남 비율
 LOOSE = 0.30        # 이보다 덜 어긋나면 '글자 비슷한 것'이 있다고 본다
@@ -69,9 +72,11 @@ class _Glyph:
 
 class _Area:
     """칸 안의 한 영역. 행마다 획 픽셀과 테두리 픽셀을 비트로 가진다. 이미지 밖은 둘 다 아니다.
-    any_hue: 색이 있는 밝은 픽셀도 획으로 본다(빨간 글자가 있는지 살필 때)."""
+    any_hue: 색이 있는 밝은 픽셀도 획으로 본다(빨간 글자가 있는지 살필 때).
+    crisp: 무채색 획과 아주 검은 테두리만 센다. 아이콘의 밝은 무늬와 어두운 그늘이 거의 다 빠진다."""
 
-    def __init__(self, rows, x0, y0, w, h, any_hue=False):
+    def __init__(self, rows, x0, y0, w, h, any_hue=False, crisp=False):
+        spread, black = (CRISP_SPREAD, CRISP_DARK) if crisp else (INK_SPREAD, DARK_MAX)
         self.w, self.h = w, h
         self.ink, self.dark = [], []
         height = len(rows)
@@ -85,9 +90,9 @@ class _Area:
                     if 0 <= x < width:
                         r, g, b = row[4 * x], row[4 * x + 1], row[4 * x + 2]
                         lo, hi = min(r, g, b), max(r, g, b)
-                        if (lo >= INK_MIN and hi - lo <= INK_SPREAD) or (any_hue and hi >= HUE_INK_MIN):
+                        if (lo >= INK_MIN and hi - lo <= spread) or (any_hue and hi >= HUE_INK_MIN):
                             ink |= 1 << i
-                        elif hi <= DARK_MAX:
+                        elif hi <= black:
                             dark |= 1 << i
             self.ink.append(ink)
             self.dark.append(dark)
@@ -96,6 +101,30 @@ class _Area:
         """(획, 테두리) 픽셀의 (x, y) 집합."""
         return tuple({(x, y) for y, bits in enumerate(line) for x in range(self.w) if bits >> x & 1}
                      for line in (self.ink, self.dark))
+
+
+def checked(cells, cell):
+    """실제 게임 화면으로 확인한 칸 크기들 cells(설정 marks_learn.checked_cells)에 드는지. 1픽셀까지는 같다고 본다."""
+    return any(abs(cell - c) <= 1 for c in cells or ())
+
+
+def crisp_height(cfg, cell):
+    """칸 크기 cell에서 또렷한 픽셀만 볼 때의 개수 획 높이(px). 문턱(CRISP_*)을 실제 화면으로 재지 않은 칸 크기면 None이고,
+    그때는 또렷한 픽셀로 의심을 줄이지 않는다."""
+    learn = cfg.get("marks_learn") or {}
+    layout = learn.get("layout")
+    if not layout or not checked(learn.get("checked_cells"), cell):
+        return None
+    return layout["count"]["ink_height"] * cell / layout["cell"]
+
+
+def crisp_area(rows, x0, y0, w, h, height):
+    """또렷한 픽셀만 본 영역. 여기서 온전한 글자(획의 높이 height쯤)가 그렇게 보이지 않으면 None:
+    글자가 없거나, 화면이 흐리거나 색이 바뀌어 또렷한 픽셀만으로는 글자를 가릴 수 없는 PC다."""
+    if height is None or height < CRISP_HEIGHT:
+        return None
+    area = _Area(rows, x0, y0, w, h, crisp=True)
+    return area if marks_parts.crisp(*area.pixels(), w, h, height) else None
 
 
 UNKNOWN = None      # 읽지 못함
@@ -136,11 +165,12 @@ def _wins(area, a, b):
 class _Line:
     """한 종류의 표시(개수 또는 등급). 영역과 글자 모양들."""
 
-    def __init__(self, spec, scale, cell_scale=1.0):
+    def __init__(self, spec, scale, cell_scale=1.0, crisp=None):
         x0, y0, x1, y1 = spec["area"]
         self.x0, self.y0 = round(x0 * scale), round(y0 * scale)
         self.w, self.h = round(x1 * scale) - self.x0, round(y1 * scale) - self.y0
         self.scale = cell_scale
+        self.crisp_height = crisp
         self.max_glyphs = spec["max_glyphs"]
         self.anchor = spec["anchor"]
         a, b = spec["anchor_at"]
@@ -201,18 +231,25 @@ class _Line:
         """칸(왼쪽 위 cx, cy)에서 이 표시를 읽는다. '' 표시 없음, 문자열, 또는 UNKNOWN."""
         area = self.area(rows, cx, cy)
         line = self._placed(rows, cx, cy, area)
-        if line is UNKNOWN or (careful and not self._explained(area, line)):
+        if line is UNKNOWN:
             return UNKNOWN
+        if careful:
+            crisp = self.crisp(rows, cx, cy)
+            if not self._explained(crisp or area, line, marks_parts.CRISP_TRACE if crisp else marks_parts.TRACE):
+                return UNKNOWN
         return "".join(p.glyph.name for p in line)
 
-    def area(self, rows, cx, cy, any_hue=False):
-        return _Area(rows, cx + self.x0, cy + self.y0, self.w, self.h, any_hue)
+    def area(self, rows, cx, cy, any_hue=False, crisp=False):
+        return _Area(rows, cx + self.x0, cy + self.y0, self.w, self.h, any_hue, crisp)
 
-    def _explained(self, area, line):
+    def crisp(self, rows, cx, cy):
+        return crisp_area(rows, cx + self.x0, cy + self.y0, self.w, self.h, self.crisp_height)
+
+    def _explained(self, area, line, trace=marks_parts.TRACE):
         """놓인 글자들이 영역의 글자 같은 획을 다 설명하는가. 기준 모양에 없는 숫자가 있으면 False가 된다:
         닮은 숫자로 읽었으면 획이 남거나 모자라고, 못 보고 지나쳤으면 글자 같은 덩어리가 남는다."""
         ink, dark = area.pixels()
-        comps = marks_parts.components(ink)
+        comps = marks_parts.components(ink, trace != marks_parts.CRISP_TRACE)
         drawn = {}
         for p in line:
             drawn[p] = {(p.x + x, p.y + y) for y, bits in enumerate(p.glyph.ink) for x in range(p.glyph.w) if bits >> x & 1}
@@ -221,6 +258,9 @@ class _Line:
         rest = [c for c in comps if not c & used]
         if line:
             extra = set().union(*mine) - used
+            if trace == marks_parts.CRISP_TRACE:      # 숫자는 모두 같은 줄에 선다. 줄의 위나 아래로 이어진 것은 획에 닿은 아이콘이다
+                top, bottom = min(p.y for p in line), max(p.y + p.glyph.h for p in line)
+                extra = {(x, y) for x, y in extra if top <= y < bottom}
             for p, pixels in drawn.items():
                 near = sum(1 for x, y in extra if p.x - 1 <= x <= p.x + p.glyph.w)
                 if len(pixels - ink) + near > CAREFUL * len(pixels):
@@ -231,7 +271,7 @@ class _Line:
         apart = max(1, round(APART * self.scale))
         lo = line[0].x - apart if line else min(self.anchor_at) - apart
         hi = line[-1].x + line[-1].glyph.w + apart if line else max(self.anchor_at) + apart
-        return not marks_parts.anything(rest, ink, dark, area.w, area.h, heights[len(heights) // 2], lo, hi)
+        return not marks_parts.anything(rest, ink, dark, area.w, area.h, heights[len(heights) // 2], lo, hi, trace)
 
     def _placed(self, rows, cx, cy, area):
         """읽은 글자들의 자리(왼쪽부터). 빈 목록은 표시 없음."""
@@ -273,8 +313,8 @@ CELL_TOLERANCE = 1  # 기준 모양의 칸 크기와 이만큼(px)까지 달라�
 
 
 class MarkReader:
-    def __init__(self, profile, cell):
-        """profile: 기준 모양 파일의 내용. cell: 지금 칸 크기(px).
+    def __init__(self, profile, cell, crisp=None):
+        """profile: 기준 모양 파일의 내용. cell: 지금 칸 크기(px). crisp: crisp_height의 값. None이면 또렷한 픽셀로 보지 않는다.
 
         기준 모양은 크기를 바꾸지 않으므로, 칸 크기가 기준과 CELL_TOLERANCE보다 많이 다르면
         (다른 해상도) 어느 글자도 맞지 않아 '표시 없음'(개수 1)으로 잘못 읽힌다. 그래서 그때는
@@ -284,7 +324,7 @@ class MarkReader:
         self.supported = abs(cell - profile["cell"]) <= CELL_TOLERANCE
         scale = cell / profile["cell"]
         size = cell / BASE_CELL
-        self.count_line = _Line(profile["count"], scale, size)
+        self.count_line = _Line(profile["count"], scale, size, crisp)
         self.mark_line = _Line(profile["mark"], scale, size)
         # 이 PC에서 만든 기준 모양(marks_learn.py)은 숫자가 다 없을 수 있다. 없는 숫자가 든 칸을 닮은 숫자나 '표시 없음'(1개)으로
         # 읽지 않게 더 의심하며 읽는다. 숫자는 다 있어도 견본이 모자라 확인이 덜 된 것(profile["careful"])도 같다
@@ -294,9 +334,9 @@ class MarkReader:
         self.by_rule = not {g.name for g in self.mark_line.glyphs} >= set("IVX")
 
     @classmethod
-    def load(cls, path, cell):
+    def load(cls, path, cell, crisp=None):
         with open(path, encoding="utf-8") as f:
-            return cls(json.load(f), cell)
+            return cls(json.load(f), cell, crisp)
 
     def unsupported_message(self, cell):
         return (f"칸 크기 {cell}px에 맞는 글자 기준 모양이 없습니다(기준은 {self.profile_cell}px). "
@@ -320,9 +360,11 @@ class MarkReader:
         if not self.by_rule:
             return self.mark_line.read(rows, x0, y0)
         line = self.mark_line
-        area = line.area(rows, x0, y0)
+        # 이 칸의 개수가 또렷한 픽셀만으로 보이면 등급 표시도 그렇게 본다: 밝은 아이콘의 무늬를 표시로 의심하지 않는다
+        crisp = bool(self.count_line.crisp(rows, x0, y0))
+        area = line.area(rows, x0, y0, crisp=crisp)
         args = area.w, area.h, MARK_HEIGHT * line.scale, line.anchor_at, line.scale
-        text = marks_parts.roman(*area.pixels(), *args)
+        text = marks_parts.roman(*area.pixels(), *args, marks_parts.CRISP_TRACE if crisp else marks_parts.TRACE)
         if text == "":      # 흰 글자는 없다. 색 있는 글자(빨간 표시 등)로 읽히면 표시 없음이 아니라 모름이다
             text = UNKNOWN if marks_parts.roman(*line.area(rows, x0, y0, any_hue=True).pixels(), *args) else ""
         return text if not text or from_roman(text) is not None else UNKNOWN

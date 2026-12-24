@@ -29,7 +29,7 @@ class CaptureDue(unittest.TestCase):
         self.assertFalse(view.capture_due(status()))
         self.assertFalse(view.capture_due(status(last_run=ended, recording=False)))
         self.assertFalse(view.capture_due(status(last_run=ended, in_map=True)))
-        for state in ("active", "died", "skipped", "abandoned"):
+        for state in ("active", "skipped", "abandoned"):
             self.assertFalse(view.capture_due(status(last_run=dict(ended, status=state))))
         # 켜기 전에 끝난 판은 캡처를 붙일 수 없다
         self.assertFalse(view.capture_due(status(last_run=ended, since="2026-12-09 20:06:00")))
@@ -50,8 +50,7 @@ class CaptureDue(unittest.TestCase):
         self.assertEqual(step(tablets=4, waystone=way), ("경로석 등록됨 · 맵에 들어가세요", None))
         self.assertIn("서판 2/4", step(waystone=way)[1])
         self.assertIn("[Ctrl+F3]", step(runs=10, recorded=10, last_run=run(captures=1), waystone=way)[0])
-        self.assertIn("이어집니다", step(recorded=1, last_run=run("died"))[0])
-        for quiet in (dict(recording=False), dict(in_map=True), dict(recorded=1, last_run=run())):
+        for quiet in (dict(recording=False), dict(in_map=True), dict(recorded=1, last_run=run()), dict(recorded=1, last_run=dict(run(), died=1))):
             self.assertIsNone(step(**quiet))
         self.assertIn("[Alt+F2]", step(keys=dict(KEYS, register="Alt+F2"))[0])
 
@@ -59,6 +58,9 @@ class CaptureDue(unittest.TestCase):
         s = status(keys=dict(KEYS, capture="Ctrl+F6"), last_run=run())
         self.assertEqual(view.banner_lines(s, False), ("보상 캡처 · 인벤토리를 열고 [Ctrl+F6]", None))
         self.assertEqual(view.banner_lines(s, True)[1], "또는 반짝이는 아이콘 오른쪽 클릭")
+        died = dict(s, last_run=dict(run(), died=1))
+        self.assertEqual(view.banner_lines(died, True), ("사망한 판 · 주운 것이 있으면 캡처 [Ctrl+F6]", "또는 반짝이는 아이콘 오른쪽 클릭"))
+        self.assertIn("추가로", view.banner_lines(dict(s, last_run=dict(run(captures=1), died=1)), False)[0])
         again = dict(s, last_run=run(captures=1))       # 캡처한 판에 다시 들어갔다 나옴
         self.assertEqual(view.banner_lines(again, False),
                          ("추가로 가져온 것이 있으면 캡처 · [Ctrl+F6]", "먼저 캡처한 것은 보관함에 넣은 뒤"))
@@ -178,11 +180,11 @@ class NowBox(unittest.TestCase):
         active = dict(in_map=True, recorded=4, runs=3, last_run=run("active"), waystone={"tier": 15})
         self.assertEqual(self.box(**active), (view.IDLE, "맵 안 · MapA", "나오면 인벤토리를 열고 F3"))
         self.assertEqual(view.sub_line(status(**active)), "묶음 3 · 4판째 · 서판 2장")
-        # 나온 뒤에도 방금 판을 센다. 캡처하면 그대로 4판이고, 죽은 판과 캡처할 수 없는 판은 세지 않는다
+        # 나온 뒤에도 방금 판을 센다. 죽어서 끝난 판도 같다. 캡처하면 그대로 4판이고, 캡처할 수 없는 판은 세지 않는다
         out = dict(active, in_map=False, last_run=dict(run(), ended_at="2026-12-09 20:05:00"))
         self.assertEqual(view.sub_line(status(**out)), "묶음 3 · 4판(캡처 전) · 서판 2장")
         self.assertIn(" · 4판 · ", view.sub_line(status(**dict(out, runs=4, last_run=run(captures=1)))))
-        self.assertIn(" · 3판 · ", view.sub_line(status(**dict(out, last_run=run("died")))))
+        self.assertIn(" · 4판(캡처 전) · ", view.sub_line(status(**dict(out, last_run=dict(out["last_run"], died=1)))))
         self.assertIn(" · 3판 · ", view.sub_line(status(**dict(out, since="2026-12-09 20:06:00"))))
         self.assertEqual(view.sub_line(status(runs=3)), "묶음 3 · 3판 · 서판 2장")
         self.assertEqual(view.sub_line(status(runs=3, batch_name="환영 셋")), "환영 셋 · 묶음 3 · 3판 · 서판 2장")
@@ -228,7 +230,8 @@ class NowBox(unittest.TestCase):
         self.assertEqual(self.box(tablets=4)[:2], (view.OK, "서판 4장 등록 완료"))
 
     def test_other_ends(self):
-        self.assertIn("죽어서", self.box(recorded=1, last_run=run("died"))[1])
+        self.assertEqual(self.box(recorded=1, last_run=dict(run(), died=1)), (view.NOW, "사망한 판 · 주운 것이 있으면 캡처", "인벤토리를 열고 F3"))
+        self.assertEqual(self.box(recorded=1, last_run=dict(run(captures=1), died=1))[0], view.OK)
         self.assertEqual(self.box(recorded=1, last_run=run("skipped"))[1], "다음 맵으로 가세요")
 
     def test_batch_end_reminder(self):
@@ -335,8 +338,16 @@ class QuitQuestion(unittest.TestCase):
         # 켜기 전에 끝난 판은 지금도 캡처할 수 없다: 끝내도 달라지지 않는다
         self.assertIsNone(self.ask(last_run=last, since="2026-12-09 21:00:00"))
 
-    def test_died_run_cannot_be_continued_after_restart(self):
-        self.assertIn("이어지지 않습니다", self.ask(last_run=run("died")))
+    def test_died_run_would_not_continue(self):
+        last = dict(run(captures=1), died=1, ended_at="2026-12-09 20:10:00")
+        q = self.ask(last_run=last, since="2026-12-09 20:00:00")            # 캡처했어도 묻는다
+        self.assertIn("이어지지 않습니다", q)
+        self.assertNotIn("캡처하지 않았습니다", q)
+        q = self.ask(last_run=dict(last, captures=0))
+        self.assertIn("아직 캡처하지 않았습니다", q)
+        self.assertIn("이어지지 않습니다", q)
+        self.assertIsNone(self.ask(last_run=last, since="2026-12-09 21:00:00"))     # 켜기 전에 끝난 판은 지금도 이어지지 않는다
+        self.assertIsNone(self.ask(last_run=dict(last, status="skipped")))
 
     def test_popup_has_quit_and_keep(self):
         p = view.quit_popup("맵 안입니다(MapA).", 12)

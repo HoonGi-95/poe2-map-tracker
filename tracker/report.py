@@ -52,6 +52,7 @@ class RunRow:
     chaos: float = None
     items: dict = field(default_factory=dict)   # {이름: 개수}
     waystone: dict = None   # 경로석 해석 결과. 등록하지 않았으면 None
+    died: bool = False      # 죽어서 끝난 판
 
 
 @dataclass
@@ -118,15 +119,15 @@ def collect(db, basis=None, min_unit_divine=0.0, batch=None):
             "SELECT id, league, started_at, closed_at, name FROM batches WHERE ? IS NULL OR id=? ORDER BY id", (batch, batch)):
         priced = basis.has(league)
         runs = []
-        for run_id, area, seconds, captures, analyzed, unknown, taken, waystone, excluded in db.execute(
+        for run_id, area, seconds, captures, analyzed, unknown, taken, waystone, excluded, died in db.execute(
                 f"SELECT runs.id, COALESCE({AREA_NAME}, runs.area), runs.seconds, COUNT(c.id), SUM(c.analyzed_at IS NOT NULL),"
                 " SUM(COALESCE(c.unknown, 0)), MAX(c.taken_at), runs.waystone_info,"
-                " json_group_array(c.excluded)"
+                " json_group_array(c.excluded), runs.died"
                 " FROM runs JOIN captures c ON c.run_id = runs.id"
                 " WHERE runs.batch_id=? AND runs.status=? GROUP BY runs.id ORDER BY runs.started_at, runs.id",
                 (bid, COMPLETED)):
             row = RunRow(run_id, taken, area, seconds, captures, analyzed == captures, unknown, excluded_kinds(json.loads(excluded)),
-                         waystone=json.loads(waystone) if waystone else None)
+                         waystone=json.loads(waystone) if waystone else None, died=bool(died))
             if priced:
                 row.divine = row.chaos = 0.0
             for item, count, category, item_id in db.execute(
@@ -260,6 +261,9 @@ def text(leagues, basis=None):
                 f"{b.unknown:>6}  {b.skipped:>4}")
             if b.name:
                 lines.append(f"      이름: {b.name}")
+            died = sum(1 for r in b.counted if r.died)
+            if died:
+                lines.append(f"      사망한 판 {died}개가 들어 있습니다.")
             if b.unanalyzed:
                 lines.append(f"      분석 전 판 {b.unanalyzed}개 제외(시간·가치에 넣지 않음. 분석되면 들어감)")
             if b.excluded:

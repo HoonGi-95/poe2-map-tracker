@@ -24,6 +24,7 @@ from . import overlay_view as view
 from . import value_view
 from .overlay_help import draw_help
 from .overlay_master import MasterRow
+from .overlay_regex import RegexBox
 from .reminder import CaptureReminder
 
 C = view.COLORS
@@ -255,6 +256,7 @@ class Overlay:
     ({toggle, capture, register, cancel(undo), yes, no, suspend(bool)}. 단축키 스레드로 넘기는 것은 부르는 쪽 몫).
     commands에 stats·settings가 있으면 [통계]와 [더 보기] 안의 [설정]을 둔다(set_menu로 도는 중인지 알린다).
     commands에 grid가 있으면 [더 보기] 안에 [보상 칸 정하기]를 둔다(누를 때 화면을 한 번 복사한다).
+    commands에 regexes(목록 읽기)와 copy_regex(글)가 있으면 [더 보기] 안에 [정규식]을 둔다(overlay_regex.py).
     commands에 quit이 있으면 [더 보기] 안에 [프로그램 끝내기]를 둔다(잃는 것이 있으면 한 번 묻고 quit()을 부른다, request_quit).
     commands의 capture_icon은 반짝이는 아이콘의 오른쪽 클릭이(reminder.py), keep_capture·discard_capture·ask_capture(bool)는
     캡처한 뒤의 "저장할까요?"가 부른다.
@@ -304,6 +306,7 @@ class Overlay:
         self.key_window = None
         self.show_more = False      # [더 보기]를 펼쳤는지. 접으면 도로 닫힌다
         self.show_keys = False
+        self.show_regexes = self._regexes_open = False
         self._keys_drawn = None     # keys_box에 그려 둔 내용(달라질 때만 다시 만든다)
         self._drag = None
         self.key_failures = {}      # 등록하지 못한 키 {동작: 키}. 기록 중인 동안 펼친 창과 아이콘에 계속 보인다
@@ -449,15 +452,22 @@ class Overlay:
         self.keys_box.grid(row=3, column=0, columnspan=2, sticky="ew", pady=gap)
         if "grid" in self.commands:     # 누른 그 한 번에 게임 화면을 한 번 복사해 칸 정하기 창을 연다(gridshot.py)
             self.menu_btns["grid"] = place(_button(box, view.menu_label("grid", False), lambda: self._do("grid")), 4, 0, 2)
+        self.regex_box = None
+        if "regexes" in self.commands:      # 펼칠 때 목록을 한 번 읽고, 누른 한 줄을 클립보드에 한 번 쓴다
+            self.regex_btn = place(_button(box, "", self.toggle_regexes), 5, 0, 2)
+            self.regex_box = RegexBox(box, self.commands["regexes"], self.commands["copy_regex"], self._regexes_changed,
+                                      self._regex_room, self.warn_font.measure, width)
+            self.regex_box.frame.grid(row=6, column=0, columnspan=2, sticky="ew", pady=gap)
+            _show(self.regex_box.frame, False)
         self.quit_btn = None
         if "quit" in self.commands:     # watch 전체를 끝낸다(Ctrl+C와 같은 길, 부르는 쪽 __main__)
-            self.quit_btn = place(_button(box, "프로그램 끝내기", self.request_quit), 5, 0, 2)
+            self.quit_btn = place(_button(box, "프로그램 끝내기", self.request_quit), 7, 0, 2)
         self.detail_label = label(box, FONT, "note", wraplength=width)
-        self.detail_label.grid(row=6, column=0, columnspan=2, sticky="ew")
+        self.detail_label.grid(row=8, column=0, columnspan=2, sticky="ew")
         self.notice_label = label(box, SMALL, "text3", wraplength=width)
-        self.notice_label.grid(row=7, column=0, columnspan=2, sticky="ew")
+        self.notice_label.grid(row=9, column=0, columnspan=2, sticky="ew")
         self.warn_full = label(box, SMALL, "crit", wraplength=width)
-        self.warn_full.grid(row=8, column=0, columnspan=2, sticky="ew")
+        self.warn_full.grid(row=10, column=0, columnspan=2, sticky="ew")
         self.warn_label = label(p, FONT, "crit")
         self.warn_label.grid(row=9, column=0, sticky="ew")
         self.update_btn = _button(p, "", lambda: self.commands["app_update"](None), tone="gold2")
@@ -623,7 +633,9 @@ class Overlay:
         if self.collapse_job:
             self.root.after_cancel(self.collapse_job)
             self.collapse_job = None
-        self.show_more = self.show_keys = False     # 다음에 펼치면 단순한 모습부터
+        self.show_more = self.show_keys = self.show_regexes = False     # 다음에 펼치면 단순한 모습부터
+        if self.regex_box is not None:
+            self._refresh_regexes()     # 접혀 있는 동안 목록을 쥐고 있지 않는다
         self._show_collapsed()
 
     def toggle_pin(self):
@@ -649,8 +661,27 @@ class Overlay:
         self.reminder.apply()       # 커진 창을 띠가 비킨다
         self._touch()
 
+    def toggle_regexes(self):
+        self.show_regexes = not self.show_regexes
+        if self.show_regexes:
+            self.show_keys = False          # 둘 다 펼치면 창이 화면보다 길어질 수 있다
+        self._refresh_panel()
+        self._place()
+        self._touch()
+
+    def _regexes_changed(self):
+        self._place()
+        self._touch()
+
+    def _regex_room(self, used):
+        """화면에서 정규식 상자가 쓸 수 있는 높이: 모니터 높이에서 상자(지금 높이 used)를 뺀 나머지 창을 뺀 것."""
+        self.root.update_idletasks()
+        return self._monitor()[3] - self.root.winfo_reqheight()
+
     def toggle_keys_box(self):
         self.show_keys = not self.show_keys
+        if self.show_keys:
+            self.show_regexes = False
         self._refresh_panel()
         self._place()
         self._touch()
@@ -854,6 +885,8 @@ class Overlay:
         self.more_btn.configure(text="더 보기 ▴" if self.show_more else "더 보기 ▾")
         self.keys_btn.configure(text="단축키 ▴" if self.show_keys else "단축키 ▾")
         _show(self.more_box, self.show_more)
+        if self.regex_box is not None:
+            self.regex_btn.configure(text="정규식 ▴" if self.show_regexes else "정규식 ▾")
         if self.update_offer:
             self.update_btn.configure(text=view.app_update_label(self.update_offer))
         _show(self.update_btn, self.update_offer and view.at_home(self.status))
@@ -863,6 +896,17 @@ class Overlay:
             self._refresh_status(self.status, self.keys, failures)
         self._refresh_notices(failures)
         self._refresh_keys()
+        if self.regex_box is not None:
+            self._refresh_regexes()
+
+    def _refresh_regexes(self):
+        """여닫을 때만 읽고 그린다. 상태가 바뀌어 다시 그릴 때는 그대로 둔다."""
+        on = self.show_more and self.show_regexes
+        if on == self._regexes_open:
+            return
+        self._regexes_open = on
+        _show(self.regex_box.frame, on)
+        self.regex_box.open() if on else self.regex_box.close()
 
     def _refresh_status(self, s, keys, failures):
         box = value_view.box(view.now_box(s, self.reminder_runs, self.reminder.empty), s, self.value)

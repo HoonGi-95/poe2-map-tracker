@@ -74,3 +74,24 @@ def current_prices(needed, fetch, cached):
             for item_id, value in prices.items():
                 basis.prices[league, category, item_id] = value
     return basis
+
+
+class ReceivedPrices:
+    """받아 둔 시세 파일로만 만드는 시세(요청하지 않는다). 통계 화면이 떠 있는 동안 기록의 분류가 늘거나 파일이 바뀌면 다시 읽는다."""
+
+    def __init__(self, categories, data):
+        """categories(): {리그: [분류]}. data: gamedata.GameData."""
+        self.categories = categories
+        self.data = data
+        self._seen = None
+
+    def changed(self):
+        """전에 읽은 뒤로 분류나 파일이 달라졌으면(처음이면 늘) 새로 읽은 PriceBasis, 아니면 None(파일의 시각만 본다)."""
+        needed = self.categories()
+        seen = [(league, c, self.data.price_file_time(league, c)) for league, cats in needed.items() for c in cats]
+        if seen == self._seen:
+            return None
+        self._seen = seen
+        basis = current_prices(needed, self.data.cached_price_table, self.data.cached_price_table)
+        basis.stale.clear()     # 일부러 받아 둔 것을 읽었다. 새로 받지 못한 것이 아니다
+        return basis

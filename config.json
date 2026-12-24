@@ -113,7 +113,11 @@
     "tolerance": 14,
     "blank": 0.97,
     "max_cols": 2,
-    "max_rows": 4
+    "max_rows": 4,
+    "icon_px": 64,
+    "item_max_score": 30,
+    "item_min_margin": 15,
+    "item_max_flat": 0.5
   },
   "ninja_icons": {
     "categories": ["LineageSupportGems"],

@@ -88,9 +88,9 @@ def read_cells(db, league):
     """그 리그의 모름 칸(분석한 캡처, 완료 판). [dict]. 보상 표를 한 번 훑는다(모름 칸만 메모리에 남는다)."""
     where, args = league_where(league)
     cols = ("id", "capture_id", "row", "col", "dx", "dy", "item_id", "category", "name", "count", "guess",
-            "run_id", "batch_id", "started_at", "image", "grid", "taken_at", "cap_source")
+            "run_id", "batch_id", "started_at", "image", "grid", "taken_at", "cap_source", "rows", "cols")
     sql = ("SELECT w.id, w.capture_id, w.row, w.col, w.dx, w.dy, w.item_id, w.category, w.name, w.count, w.guess,"
-           " r.id, r.batch_id, r.started_at, c.image, c.grid, c.taken_at, c.source"
+           " r.id, r.batch_id, r.started_at, c.image, c.grid, c.taken_at, c.source, w.rows, w.cols"
            " FROM rewards w JOIN captures c ON c.id = w.capture_id JOIN runs r ON r.id = c.run_id"
            " JOIN batches b ON b.id = r.batch_id"
            f" WHERE (w.item_id IS NULL OR w.count IS NULL) AND r.status = ? AND c.analyzed_at IS NOT NULL AND {where}"
@@ -285,7 +285,7 @@ def build(db, league, capture_view, image_dir, memo=None, persist=False, log=Non
             "item_id": first["item_id"] if g["kind"] == "count" else None,
             "batches": len({c["batch_id"] for c, _ in members}),
             "cells": [{"id": c["id"], "capture_id": c["capture_id"], "row": c["row"], "col": c["col"],
-                       "batch_id": c["batch_id"], "run_id": c["run_id"], "run": numbers.get(c["run_id"]),
+                       "rows": c["rows"] or 1, "cols": c["cols"] or 1, "batch_id": c["batch_id"], "run_id": c["run_id"], "run": numbers.get(c["run_id"]),
                        "count": c["count"], "guess": c["guess"],
                        "image": c["capture_id"] in captures,
                        "distance": None if d is None else round(d, 1)} for c, d in members],

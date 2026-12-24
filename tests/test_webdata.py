@@ -97,7 +97,8 @@ class Responses(Base):
         self.assertEqual((cap["width"], cap["height"]), (106, 106))  # PNG 머리에서 읽음
         self.assertEqual(cap["grid"]["cols"], 2)
         self.assertEqual(res["unknown"], [{"id": res["unknown"][0]["id"], "capture_id": cap["id"], "row": 1,
-                                           "col": 0, "kind": "item", "name": None, "guess": "후보", "count": 1}])
+                                           "col": 0, "kind": "item", "name": None, "guess": "후보", "count": 1,
+                                           "rows": 1, "cols": 1}])
         self.assertEqual(res["run"]["unknown_cells"], 1)
         skipped = data["batch"]["1"]["runs"][1]["id"]
         self.assertEqual(data["run"][str(skipped)]["captures"], [])
@@ -191,9 +192,9 @@ class Site(Base):
 
     def test_files_and_page(self):
         index = self.write()
-        self.assertEqual(sorted(os.listdir(self.out)), ["api.js", "app.js", "batch-1.js", "batch-2.js", "data.js",
+        self.assertEqual(sorted(os.listdir(self.out)), ["api.js", "app.js", "batch-1.js", "batch-2.js", "data.js", "deaths-view.js", "deaths.js",
                                                         "glyphs-view.js", "icon.png", "index.html", "options-view.js",
-                                                        "options.css", "options.js",
+                                                        "options.css", "options.js", "regex-view.js",
                                                         "style.css", "unknown-view.js", "unknown.js"])
         page = open(index, encoding="utf-8").read()
         self.assertIn('<script src="data.js"></script>', page)
@@ -279,6 +280,10 @@ class Site(Base):
         unknown = webdata.write_unknown
         webdata.write_unknown = lambda *args: None
         self.addCleanup(setattr, webdata, "write_unknown", unknown)
+        # 사망한 판(deaths.js)도 리그 전체의 판을 필요한 열만 한 번 훑는다(tests/test_deaths.py). 여기서는 뺀다
+        deaths = webdata.write_deaths
+        webdata.write_deaths = lambda *args: None
+        self.addCleanup(setattr, webdata, "write_deaths", deaths)
         self.write()
         # 판 번호를 한 번 훑는 것 말고는, 판·캡처·보상·서판을 묶음 하나의 것만 읽는다(번호나 묶음 id로)
         whole = [q for q in queries if "FROM runs" in q and "ORDER BY batch_id" in q]

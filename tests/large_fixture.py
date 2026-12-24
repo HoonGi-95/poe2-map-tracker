@@ -82,7 +82,7 @@ def picture(grid, items, noise=None, slip=(0, 0), extra=8):
             for x in range(x0, xe):
                 c = shape((x - x0 + .5) / n, (y - y0 + .5) / n)
                 if c:
-                    base = c if name in LARGE else color
+                    base = c if name in LARGE or color is None else color      # color가 None이면 함수가 색을 준다
                     shade = 1 - .3 * ((x * 7 + y * 3) % 11) / 11       # 무늬
                     if name in LARGE:       # 넓게 바뀌는 명암(칸마다 그림이 다르게)
                         shade *= .8 + .2 * math.sin((x - x0) / n * 2.3 + (y - y0) / n * 1.7)

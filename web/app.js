@@ -7,7 +7,7 @@
  *   #/batch/<id>             기록에서 그 묶음을 고른 것
  *   #/run/<id>               기록에서 그 판까지 고른 것(판에서 얻은 것이 판 표 아래에)
  *   #/todo[/<리그>]          정리할 것: 알아보지 못한 칸, 아직 분석 안 된 판, 최근에 고친 것
- *   #/<이름>[/<리그>]        window.TrackerViews에 등록된 화면: options(옵션 비교), unknown·glyphs(정리할 것의 아래 화면)
+ *   #/<이름>[/<리그>]        window.TrackerViews에 등록된 화면: options(옵션 비교), deaths(사망), regex(정규식), unknown·glyphs(정리할 것의 아래 화면)
  * 예전 화면의 주소(#/, #/league, #/batch, #/run, #/options, #/unknown, #/glyphs)는 모두 위의 맞는 자리로 간다.
  * 화면에 넣는 글자는 모두 textContent로 넣는다(서판·경로석 원문은 사용자가 복사한 글이라 HTML로 해석하지 않는다).
  *
@@ -29,7 +29,7 @@
   const api = window.TrackerAPI;
   const $main = document.getElementById("main");
   const $basis = document.getElementById("basis");
-  const $league = document.getElementById("league");
+  const $leagueNote = document.getElementById("league-note");
   const $foot = document.getElementById("foot");
   const $tabs = document.getElementById("tabs");
   const $marksNote = document.getElementById("marks-note");
@@ -150,6 +150,17 @@
 
   // ---- 시세 상태 (머리줄 오른쪽에 작게. 누르면 자세한 내용)
 
+  const NOT_YET = "이 분류의 시세를 아직 받지 않았습니다. 은신처에서 [통계]를 누르면 받습니다.";
+  const notYet = (prices, category) => !prices.error && prices.missing_categories.includes(category);
+
+  // 분류마다 받은 때가 한 시간 넘게 다르면(받아 둔 것을 함께 씀) 가장 늦은 때만 보이지 않고 범위로
+  const spread = (prices) => !!prices.from && Date.parse(prices.to.replace(" ", "T")) - Date.parse(prices.from.replace(" ", "T")) > 3600000;
+  function priceWhen(prices) {
+    const from = fmtShort(prices.from), to = fmtShort(prices.to);
+    if (!spread(prices)) return to;
+    return prices.from.slice(0, 10) === prices.to.slice(0, 10) ? `${from} ~ ${to.slice(6)}` : `${from.slice(0, 5)} ~ ${to.slice(0, 5)}`;
+  }
+
   function renderBasis(prices, hasBatches) {
     $basis.replaceChildren();
     if (!prices) return;
@@ -166,12 +177,16 @@
       lines.push("시세를 받지 못해 가치 없이 아이템 개수만 보여 줍니다.");
     } else {
       const when = `기준 시각 ${from === to ? from : `${from} ~ ${to}`} · ${prices.source}`;
-      if (prices.state === "stale") { kind = "warn"; label = `지난 시세 ${fmtShort(prices.to)}`; lines.push(`새로 받지 못해 받아 둔 시세로 계산했습니다. ${when}`); }
-      else if (missing.length) { kind = "warn"; label = `일부 시세 없음 ${fmtShort(prices.to)}`; lines.push(when); }
-      else { kind = "good"; label = `시세 ${fmtShort(prices.to)}`; lines.push(`가치는 이 시세로 계산했습니다. ${when}`); }
+      if (prices.state === "stale") { kind = "warn"; label = `지난 시세 ${priceWhen(prices)}`; lines.push(`새로 받지 못해 받아 둔 시세로 계산했습니다. ${when}`); }
+      else if (missing.length) { kind = "warn"; label = `일부 시세 없음 ${priceWhen(prices)}`; lines.push(when); }
+      else { kind = "good"; label = `시세 ${priceWhen(prices)}`; lines.push(`가치는 이 시세로 계산했습니다. ${when}`); }
       if (prices.stale_categories.length) lines.push(`새로 받지 못한 분류: ${prices.stale_categories.join(", ")}`);
-      if (missing.length) lines.push(`시세가 없어 가치에 넣지 않은 분류: ${missing.join(", ")}`);
+      else if (spread(prices)) lines.push("분류마다 시세를 받은 때가 다릅니다. 은신처에서 [통계]를 누르면 새로 받습니다.");
       if (prices.min_unit_divine) lines.push(`단가 ${prices.min_unit_divine} 디바인 미만 아이템은 뺐습니다.`);
+    }
+    if (missing.length) {
+      lines.push(`시세가 없어 가치에 넣지 않은 분류: ${missing.join(", ")}`);
+      if (!prices.error) lines.push(NOT_YET);
     }
     if (prices.error) lines.push(`받지 못한 까닭: ${prices.error}`);
     $basis.append(h("details", { class: `price ${kind}` },
@@ -193,23 +208,22 @@
     return `#/${encodeURIComponent(name)}${isCurrent(league) ? "" : `/${encodeURIComponent(league)}`}`;
   }
 
-  // ---- 리그 고르기
+  // ---- 다른 리그: 평소에는 지금 리그만 보인다. 기록이 있는 다른 리그가 있을 때만 요약의 맨 아래에서 고른다(사용자 결정 2026-12-25)
 
-  function renderLeagueSelect(selected) {
-    $league.replaceChildren();
-    for (const lg of leagues.leagues) {
-      $league.append(h("option", { value: lg.name, selected: lg.name === selected, text: `${leagueLabel(lg.name)} (묶음 ${lg.batches})` }));
-    }
-    $league.disabled = leagues.leagues.length < 2;
+  const otherLeagues = (shown) => leagues.leagues.filter((lg) => lg.batches && lg.name !== shown && !isCurrent(lg.name));
+
+  function leaguePicker(shown) {
+    const others = otherLeagues(shown);
+    return others.length ? h("details", { class: "other-leagues" }, h("summary", { text: "다른 리그 기록 보기" }),
+      h("ul", null, others.map((lg) => h("li", null, goLink({ class: "link", href: leagueHref(lg.name), text: `${leagueLabel(lg.name)} (묶음 ${fmtInt(lg.batches)}개)` }))))) : null;
   }
 
-  $league.addEventListener("change", () => {
-    // 보고 있던 화면의 그 리그로(고른 묶음·판이 있으면 그 리그의 기록으로)
-    const first = location.hash.replace(/^#\/?/, "").split("/")[0];
-    const ext = first && Object.prototype.hasOwnProperty.call(views, first) && views[first];
-    const name = ext || first === "todo" ? first : ["records", "batch", "run"].includes(first) ? "records" : null;
-    location.hash = name ? `#/${name}/${encodeURIComponent($league.value)}` : leagueHref($league.value);
-  });
+  function renderLeagueNote(shown) {
+    if (!$leagueNote) return;
+    $leagueNote.hidden = isCurrent(shown);
+    $leagueNote.replaceChildren(...($leagueNote.hidden ? [] : [h("span", { text: `다른 리그의 기록을 보고 있습니다: ${leagueLabel(shown)}` }),
+      goLink({ class: "link", href: "#/", text: "지금 리그로 돌아가기" })]));
+  }
 
   // ---- 정렬되는 표
 
@@ -503,9 +517,9 @@
     el.setAttribute("aria-label", `남은 일 ${jobs.length}가지`);
   }
 
-  // 화면마다 머리줄: 메뉴, 리그, 시세, 남은 일 숫자
+  // 화면마다 머리줄: 메뉴, 다른 리그라는 표시, 시세, 남은 일 숫자
   function renderTop(menu, league, list) {
-    renderLeagueSelect(league);
+    renderLeagueNote(league);
     renderMenu(menu, league);
     if (list) {
       renderBasis(list.prices, list.batches.length > 0);
@@ -661,7 +675,7 @@
     const title = h("h2", { class: "sr", tabindex: "-1", text: `${leagueLabel(list.league)} 요약` });
     const learn = learnCard(leagues.marks);
     if (!list.batches.length) {
-      $main.replaceChildren(title, ...learn, emptyRecords());
+      $main.replaceChildren(title, ...learn, emptyRecords(list.league), ...[leaguePicker(list.league)].filter(Boolean));
       decorate("home", null);
       return;
     }
@@ -680,7 +694,7 @@
     $main.replaceChildren(title, ...learn, h("div", { class: "grid g-home" }, main, flow),
       h("div", { class: "grid g2" }, bestCard("가장 잘 나온 묶음", f.best, f, "is-best", none),
         bestCard("가장 안 나온 묶음", same ? null : f.worst, f, "is-worst", same ? "견줄 다른 묶음이 없습니다." : none)),
-      h("div", { class: "grid g3" }, optionCards(list.league, token), todoCard(list, list.league)));
+      h("div", { class: "grid g3" }, optionCards(list.league, token), todoCard(list, list.league)), ...[leaguePicker(list.league)].filter(Boolean));
     flow.afterInsert();
     decorate("home", null);
   }
@@ -698,8 +712,9 @@
       h("a", { class: "btn btn-primary", href: "#/glyphs", text: TEACH }))];
   }
 
-  const emptyRecords = () => emptyState("이 리그에는 기록된 묶음이 없습니다.",
-    "게임에서 서판이나 경로석에 마우스를 올리고 F4를 두 번 누르거나 Ctrl+F3을 누르면 기록이 시작됩니다. 맵을 돌고 나와 F3으로 보상을 캡처하면 판이 묶음으로 기록됩니다. 통계를 다시 열면 여기에 보입니다. 다른 리그의 기록은 오른쪽 위의 리그 고르기에서 볼 수 있습니다.");
+  const emptyRecords = (league) => emptyState("이 리그에는 기록된 묶음이 없습니다.",
+    "게임에서 서판이나 경로석에 마우스를 올리고 F4를 두 번 누르거나 Ctrl+F3을 누르면 기록이 시작됩니다. 맵을 돌고 나와 F3으로 보상을 캡처하면 판이 묶음으로 기록됩니다. 통계를 다시 열면 여기에 보입니다."
+      + (otherLeagues(league).length ? " 다른 리그의 기록은 [요약] 맨 아래의 [다른 리그 기록 보기]에 있습니다." : ""));
 
   // ---- 기록: 왼쪽 묶음 목록, 오른쪽 고른 묶음(핵심 수치, 서판, 판 표, 고른 판에서 얻은 것)
 
@@ -754,7 +769,7 @@
         h("span", { class: "bcard-row" }, h("span", { class: "bcard-name" }, h("b", null, batchTitle(b)), tags),
           h("span", { class: "bcard-val num", title: f.priced && b.divine_per_hour !== null ? `시간당 ${fmtDiv(b.divine_per_hour)} div · ${fmtChaos(b.chaos_per_hour)} 카오스` : null },
             h("span", { class: "sr", text: "시간당 " }), f.priced ? fmtDiv(b.divine_per_hour) : "-")),
-        h("span", { class: "bcard-row sub" }, h("span", { text: `${b.run_count}판 · ${n ? `서판 ${n}장` : b.tablets ? "서판 원문만" : "서판 없음"}` }),
+        h("span", { class: "bcard-row sub" }, h("span", { text: `${b.run_count}판${b.died_count ? `(사망 ${b.died_count})` : ""} · ${n ? `서판 ${n}장` : b.tablets ? "서판 원문만" : "서판 없음"}` }),
           f.priced ? vsAvg(b.divine_per_hour, f.avg) : null),
         who ? h("span", { class: "bcard-row sub" }, h("span", { text: `대가 ${who}` })) : null),
       del ? del(b) : null);
@@ -861,7 +876,7 @@
     if (!list.batches.length) {
       rec = null;
       const slot = h("div");
-      $main.replaceChildren(h("h2", { class: "sr", tabindex: "-1", text: "기록" }), emptyRecords(), slot);
+      $main.replaceChildren(h("h2", { class: "sr", tabindex: "-1", text: "기록" }), emptyRecords(list.league), slot);
       window.TrackerAPI.title(`기록 · ${leagueLabel(list.league)}`);
       decorate("batches", list, { slot });
       return;
@@ -947,7 +962,7 @@
       h("div", { class: "figs" },
         fig("시간당", priced ? `${fmtDiv(b.divine_per_hour)} div` : "-", priced ? `${fmtChaos(b.chaos_per_hour)} 카오스` : null, "is-main"),
         fig("얻은 가치", priced ? `${fmtDiv(b.divine)} div` : "-", priced ? `${fmtChaos(b.chaos)} 카오스` : null),
-        fig("판", `${fmtInt(b.run_count)}판`), fig("맵 시간", fmtTime(b.seconds))),
+        fig("판", `${fmtInt(b.run_count)}판`, b.died_count ? `사망 ${fmtInt(b.died_count)}판` : null), fig("맵 시간", fmtTime(b.seconds))),
       b.unanalyzed_runs ? h("p", { class: "notice warn", text: `아직 분석 안 된 판 ${b.unanalyzed_runs}개는 위 수치에서 뺐습니다. 분석하면 들어갑니다.` }) : null,
       tablets || b.tablets ? h("div", { class: "tablet-line" }, h("p", null, h("b", { text: tablets ? `서판 ${tablets}장` : "서판" }), h("span", { class: "muted", text: ` · ${names}` })),
         fold("tablets", "옵션 보기", () => tabletCards(b), "fold-inline")) : h("p", { class: "muted", text: "서판 없음" }),
@@ -956,7 +971,7 @@
       h("div", { class: "folds" },
         fold("numbers", "자세한 수치", () => h("dl", { class: "meta" }, numbers.filter(Boolean).map(([k, v]) =>
           h("div", null, h("dt", { text: k, title: HELP[k] || null }), h("dd", { class: "num", text: v }))))),
-        fold("items", "이 묶음의 아이템 합계", () => itemsBlock(`items-${b.id}`, "아이템 합계", res.items, b.divine, priced)),
+        fold("items", "이 묶음의 아이템 합계", () => itemsBlock(`items-${b.id}`, "아이템 합계", res.items, b.divine, res.prices)),
         editable ? fold("edit", "묶음 고치기", () => {
           const slot = h("div");
           decorate("batch", res, { slot });
@@ -1010,7 +1025,7 @@
     const chips = h("ul", { class: "got" });
     const fill = (all) => {
       const items = all ? res.items : res.items.slice(0, CHIPS);
-      chips.replaceChildren(...items.map((i) => h("li", { title: i.divine !== null ? `${fmtUnit(i.divine, 2)} div` : priced ? "시세 없음" : null },
+      chips.replaceChildren(...items.map((i) => h("li", { title: i.divine !== null ? `${fmtUnit(i.divine, 2)} div` : notYet(res.prices, i.category) ? NOT_YET : priced ? "시세 없음" : null },
         h("span", { class: "item-name", "data-cat": i.category, text: i.name }), h("span", { class: "num", text: ` ×${fmtInt(i.count)}` }))));
       if (items.length < res.items.length) {
         const more = h("button", { type: "button", class: "link-btn", text: `${res.items.length - items.length}종 더 보기` });
@@ -1066,7 +1081,7 @@
         const cap = capById.get(u.capture_id);
         if (cap) openViewer(cap, u.captureNo, unknown.filter((x) => x.capture_id === cap.id), cellKey(u.capture_id, u.row, u.col), btn);
       });
-      parts.push(ub, rewards, itemsBlock(`run-items-${r.id}`, "아이템", res.items, r.divine, priced, r.analyzed ? null : "아직 분석하지 않았습니다."));
+      parts.push(ub, rewards, itemsBlock(`run-items-${r.id}`, "아이템", res.items, r.divine, res.prices, r.analyzed ? null : "아직 분석하지 않았습니다."));
     }
     parts.push(h("dl", { class: "meta" }, [
       ["지역 레벨", levelText(r)], ["시드", seedText(r)], ["시작", r.started_at || "-"], ["끝", r.ended_at || "-"], ["맵 시간", fmtTime(r.seconds)],
@@ -1116,14 +1131,14 @@
 
 
   function runTags(r) {
-    const bits = [sourceTag(r.source)];
+    const bits = [sourceTag(r.source), r.died ? h("span", { class: "tag died", title: "죽어서 끝난 판", text: "사망" }) : null];
     if (r.status === "skipped") bits.push(h("span", { class: "tag warn", title: "캡처가 없어 통계에서 뺀 판", text: "캡처 없음 · 뺌" }));
     else if (r.status === "pending") bits.push(h("span", { class: "tag", title: "끝났지만 아직 캡처하지 않은 판", text: "캡처 전" }));
     else if (r.status === "active") bits.push(h("span", { class: "tag open" }, h("span", { class: "dot", "aria-hidden": "true" }), "맵 안"));
     else {
       if (!r.analyzed) bits.push(h("span", { class: "tag warn", title: "아직 분석 안 된 캡처가 있어 묶음 수치에서 뺀 판. 분석하면 들어간다", text: "분석 안 됨 · 뺌" }));
       if (r.captures > 1) bits.push(h("span", { class: "tag", title: "캡처 뒤 같은 맵에 다시 들어갔다 온 판. 보상은 캡처들의 합", text: `캡처 ${r.captures}개 합` }));
-      if (r.deaths) bits.push(h("span", { class: "tag", text: `사망 ${r.deaths}` }));
+      if (r.deaths && !r.died) bits.push(h("span", { class: "tag", title: "맵 안에서 죽었지만 이어서 끝낸 판", text: `부활 ${r.deaths}회` }));
     }
     const got = bits.filter(Boolean);
     return got.length ? h("span", { class: "tags" }, got) : null;
@@ -1148,11 +1163,11 @@
     ];
   }
 
-  function itemColumns(total) {
+  function itemColumns(total, prices) {
     return [
       { key: "name", label: "아이템", value: (i) => i.name, cell: (i) => h("span", { class: "item-name", "data-cat": i.category }, i.name, i.excluded ? h("span", { class: "tag", title: "단가가 기준보다 낮아 가치에서 뺌", text: "뺌" }) : null) },
       { key: "count", label: "개수", num: true, value: (i) => i.count, cell: (i) => fmtInt(i.count) },
-      { key: "unit_divine", label: "단가 div", num: true, value: (i) => i.unit_divine, cell: (i) => (i.unit_divine === null ? h("span", { class: "muted", text: "시세 없음" }) : h("span", { title: String(i.unit_divine) }, fmtUnit(i.unit_divine, 2))) },
+      { key: "unit_divine", label: "단가 div", num: true, value: (i) => i.unit_divine, cell: (i) => (i.unit_divine === null ? h("span", { class: "muted", title: notYet(prices, i.category) ? NOT_YET : null, text: "시세 없음" }) : h("span", { title: String(i.unit_divine) }, fmtUnit(i.unit_divine, 2))) },
       { key: "unit_chaos", label: "단가 c", num: true, cls: "opt", value: (i) => i.unit_chaos, cell: (i) => (i.unit_chaos === null ? "-" : h("span", { title: String(i.unit_chaos) }, fmtUnit(i.unit_chaos, 2))) },
       { key: "divine", label: "합계 div", num: true, cls: "hi", value: (i) => i.divine, cell: (i) => fmtUnit(i.divine, 2) },
       { key: "chaos", label: "합계 c", num: true, value: (i) => i.chaos, cell: (i) => fmtChaos(i.chaos) },
@@ -1166,14 +1181,17 @@
 
   // 아이템 표. 길면 앞의 TOP개만 보이고 [모두 보기](정렬한 순서의 앞. 처음에는 가치 큰 순 = 보상 상위)
   const TOP = 10;
-  function itemsBlock(id, title, items, total, priced, emptyText) {
+  function itemsBlock(id, title, items, total, prices, emptyText) {
+    const priced = prices.state !== "none";
     const block = h("section", { class: "block" }, h("div", { class: "block-head" }, h("h3", { text: title }),
       h("p", { class: "muted small", text: priced ? `${fmtInt(items.length)}종` : `${fmtInt(items.length)}종 · 시세가 없어 개수만 보여 줍니다.` })));
     if (!items.length) {
       block.append(emptyState(emptyText || "알아본 아이템이 없습니다.", null));
       return block;
     }
-    let cols = itemColumns(total);
+    let cols = itemColumns(total, prices);
+    const waiting = items.filter((i) => notYet(prices, i.category)).length;
+    if (waiting) block.append(h("p", { class: "muted small", text: `시세 없음 ${fmtInt(waiting)}종: ${NOT_YET}` }));
     if (!priced) cols = cols.filter((c) => c.key === "name" || c.key === "count");
     const slot = h("div", { class: "table-slot" });
     let limit = items.length > TOP + 2 ? TOP : Infinity;
@@ -1221,7 +1239,7 @@
     const layer = h("span", { class: "marks", "aria-hidden": "true" });
     for (const u of marks) {
       const box = h("span", { class: "mark", "data-key": cellKey(u.capture_id, u.row, u.col) }, h("span", { class: "mark-no", text: String(u.mark) }));
-      placeBox(box, cap, u.row, u.col);
+      placeBox(box, cap, u.row, u.col, u.rows, u.cols);
       layer.append(box);
     }
     for (const x of cap.out || []) {
@@ -1434,6 +1452,7 @@
     const view = views[name], menu = view.menu || name;
     let lg = league !== null ? league : leagues.current;
     renderTop(menu, lg, null);
+    if (view.global) renderLeagueNote(null);      // 리그와 상관없는 화면(정규식 등)
     // 남은 일 숫자와 시세: 묶음 목록은 화면을 기다리게 하지 않고 따로 읽는다. 그 화면에서 고친 뒤 다시 그릴 때도 맞춘다
     const refresh = () => {
       loadList(lg).then((list) => { if (token === renderToken) { renderBadge(list); renderBasis(list.prices, list.batches.length > 0); } }, () => {});
@@ -1444,9 +1463,10 @@
       main: $main, league: lg, api, h,
       alive: () => token === renderToken,
       showBasis: (prices, hasBatches) => { if (token === renderToken) renderBasis(prices, hasBatches); },
-      showLeague: (n) => { if (token === renderToken) { lg = n; if (leagues) renderLeagueSelect(n); refresh(); } },
+      showLeague: (n) => { if (token === renderToken) { lg = n; if (leagues) renderLeagueNote(n); refresh(); } },
       leagueLabel,
       todoLink: () => h("p", { class: "back" }, goLink({ class: "link", href: viewHref("todo", lg), text: "← 정리할 것" })),
+      editCtx,        // edit.js의 단추를 그리면서 붙일 때 넘길 것(deaths-view.js)
       forget: () => { leagues = null; forgetData(); },     // 다음 화면에서 리그 목록(과 숫자를 익힌 상태)을 다시 받게
       fmt: { time: fmtTime, span: fmtSpan, div: fmtDiv, chaos: fmtChaos, int: fmtInt, unit: fmtUnit, stamp: fmtStamp, short: fmtShort, pct: fmtPct },
       parts: {
@@ -1543,11 +1563,7 @@
     } catch (err) {
       if (my !== routeSeq) return;       // 그사이 다른 화면으로 갔다. 늦은 오류로 덮지 않는다
       console.warn(err);
-      if (leagues) { renderLeagueSelect(null); renderMenu(null, null); }
-      else {
-        $league.replaceChildren(h("option", { text: "-" }));
-        $league.disabled = true;
-      }
+      if (leagues) { renderLeagueNote(null); renderMenu(null, null); }
       $basis.replaceChildren();
       errorView(err);
     } finally {

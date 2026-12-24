@@ -34,7 +34,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import webdata
+from . import regexes, webdata
 from .edits import EditError, Editor
 
 # 내주는 화면 파일: 정적 화면이 복사하는 파일(webdata.WEB_FILES) 모두와 편집 화면(edit.js). 정적 화면에 파일이 늘면
@@ -61,10 +61,11 @@ OPS = {     # 화면이 보내는 op -> (Editor 메서드, 받는 값)
     "batch.delete": ("batch_delete", ("batch",)),
     "tablet.attach": ("tablet_attach", ("batch", "tablet", "text")),
     "tablet.detach": ("tablet_detach", ("tablet",)),
-    "run.add": ("run_add", ("batch", "area", "started_at", "seconds")),
+    "run.add": ("run_add", ("batch", "area", "started_at", "seconds", "died")),
     "run.delete": ("run_delete", ("run",)),
     "run.move": ("run_move", ("run", "batch")),
     "run.seconds": ("run_seconds", ("run", "seconds")),
+    "run.died": ("run_died", ("run", "died")),                 # 사망 표시(true/false)
     "run.master": ("run_master", ("run", "master")),            # 판의 대가(None이면 모름)
     "runs.master": ("runs_master", ("batch", "master")),        # 묶음의 판 모두의 대가
     "reward.add": ("reward_add", ("run", "category", "item_id", "count")),
@@ -99,12 +100,14 @@ class Site:
     """화면에 줄 응답. 묶음 요약은 켤 때 한 번 모두 만들고, 편집한 묶음만 다시 만든다. 묶음·판 상세는 요청 때 그 묶음
     하나만 읽어 만든다."""
 
-    def __init__(self, db, builder, generated_at, marks=None):
-        """marks: [숫자 알려 주기] 화면의 일(marks_learn.Desk). 없으면 그 화면은 상태만 보인다."""
+    def __init__(self, db, builder, generated_at, marks=None, received=None):
+        """marks: [숫자 알려 주기] 화면의 일(marks_learn.Desk). 없으면 그 화면은 상태만 보인다.
+        received: 받아 둔 시세(pricing.ReceivedPrices). 기록을 다시 읽을 때마다 바뀌었는지 본다. 없으면 builder의 시세 그대로."""
         self.db = db
         self.builder = builder
         self.generated_at = generated_at
         self.marks = marks
+        self.received = received
         self.summaries = {}         # 묶음 id -> (리그, 요약)
         self.run_batch = {}         # 판 id(글) -> 묶음 id
         self._options = None        # 옵션 분석 {리그: 응답}. 처음 열 때 계산하고, 편집하면 버린다
@@ -120,7 +123,7 @@ class Site:
         out = {}
         for sql in (
                 "SELECT id, closed_at, name FROM batches",
-                "SELECT batch_id, MAX(id), TOTAL(seconds), GROUP_CONCAT(status || deaths || IFNULL(master, '') || "
+                "SELECT batch_id, MAX(id), TOTAL(seconds), GROUP_CONCAT(status || deaths || IFNULL(died, '') || IFNULL(master, '') || "
                 "(waystone IS NULL)) FROM runs GROUP BY batch_id",
                 "SELECT r.batch_id, COUNT(*), MAX(c.taken_at), TOTAL(c.analyzed_at IS NOT NULL), TOTAL(c.unknown)"
                 " FROM captures c JOIN runs r ON r.id = c.run_id GROUP BY r.batch_id",
@@ -144,9 +147,14 @@ class Site:
         return True
 
     def refresh(self, bids=None):
-        """bids: 다시 만들 묶음 id들. None이면 모두. 옵션 분석과 모름 칸은 리그 전체를 보는 계산이라 통째로 버린다."""
+        """bids: 다시 만들 묶음 id들. None이면 모두. 옵션 분석과 모름 칸은 리그 전체를 보는 계산이라 통째로 버린다.
+        새 분류의 보상이 생겼거나 시세 파일이 바뀌었으면 시세를 다시 읽고 모두 다시 만든다(요약에 가치가 들어 있다)."""
         self._options = None
         self._unknown = {}
+        basis = self.received.changed() if self.received is not None else None
+        if basis is not None:
+            self.builder.use_basis(basis)
+            bids = None
         if bids is None:        # 모두: 판 번호를 한 번만 훑어 묶음마다 넘긴다(webdata.write_site와 같은 방법)
             self.summaries.clear()
             self.run_batch.clear()
@@ -229,6 +237,14 @@ class Site:
             self._unknown[league] = unknown_cells.build(self.db, league, b.capture_view, b.captures_dir, self._sigs)
         return dict(self._unknown[league], generated_at=self.generated_at)
 
+    def deaths(self, league):
+        """사망한 판과 경로석 옵션별 사망률(docs/web-api.md "사망한 판"). 정적 화면의 deaths.js 한 리그 몫과 같은 모양."""
+        from . import deaths_report
+        if league is None:
+            league = self.builder.current
+        got = deaths_report.build(self.db, league).get(league) or deaths_report.empty(league)
+        return dict(got, generated_at=self.generated_at, masters=self.builder.masters)
+
     def tablets(self, league):
         """이 리그에서 등록한 적 있는 서판(같은 서판은 하나만, 최근 것부터). 묶음에 붙이기에서 고른다."""
         out, seen = [], set()
@@ -250,9 +266,10 @@ class Server(HTTPServer):
 
     def __init__(self, site, editor, web_dir, captures_dir, token=None, idle_seconds=IDLE_SECONDS, clock=time.monotonic,
                  log=print, request_timeout=REQUEST_TIMEOUT, port=None, view="", leave_seconds=LEAVE_SECONDS,
-                 window_open=lambda: False):
+                 window_open=lambda: False, regexes=None):
         """port: 전에 쓰던 포트. 비어 있으면 다시 쓰고(떠 있는 통계 창이 새 서버를 그대로 쓴다), 아니면 빈 포트를 새로 고른다.
-        view: 전 서버의 화면이 이 서버로 넘어오며 옮겨 갈 화면. window_open(): 통계 창이 떠 있는지(끄기 직전에만 부른다)."""
+        view: 전 서버의 화면이 이 서버로 넘어오며 옮겨 갈 화면. window_open(): 통계 창이 떠 있는지(끄기 직전에만 부른다).
+        regexes: 정규식 목록(regexes.Book). 없으면 그 화면은 비어 있다."""
         port = port if type(port) is int and 1024 <= port <= 65535 else 0
         try:
             super().__init__(("127.0.0.1", port), Handler)
@@ -264,6 +281,7 @@ class Server(HTTPServer):
         self.view = view
         self.leave_seconds = leave_seconds
         self.window_open = window_open
+        self.regexes = regexes      # regexes.Book 또는 None(모듈 이름과 같으므로 이 안에서는 모듈을 쓰지 않는다)
         self.rev = 0                        # 다른 프로세스가 기록을 바꿔 다시 읽은 횟수
         self.pages = {}                     # 열린 화면의 표시 -> 마지막으로 들은 때
         self._icon = None
@@ -442,6 +460,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, site.batches(query["league"][0] if "league" in query else None))
         if path == "/api/options":
             return self._send(200, site.options(query["league"][0] if "league" in query else None))
+        if path == "/api/deaths":
+            return self._send(200, site.deaths(query["league"][0] if "league" in query else None))
         if path == "/api/unknown":
             return self._send(200, site.unknown(query["league"][0] if "league" in query else None))
         if path == "/api/tablets":
@@ -462,6 +482,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"items": self.server.editor.search_items(query.get("q", [""])[0][:50])})
             except EditError as err:
                 return self._error(409, str(err))
+        if path == "/api/regexes":
+            try:
+                return self._send(200, {"items": self.server.regexes.items() if self.server.regexes else []})
+            except regexes.RegexError as err:
+                return self._error(500, str(err))
         if path == "/api/edits":
             return self._send(200, {"edits": self.server.editor.list_edits()})
         m = re.fullmatch(r"/api/(batches|runs)/([1-9][0-9]{0,15})", path)
@@ -477,16 +502,13 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _work(site):
-        """숫자를 익힌 뒤의 계산(learnwork.Work). 끝났으면 받아 둔 시세를 다시 읽고(새 분류의 보상이 생겼을 수 있다) 묶음을 새로 만든다."""
+        """숫자를 익힌 뒤의 계산(learnwork.Work). 끝났으면 묶음을 새로 만든다(새 분류의 보상이 생겼으면 시세도 다시 읽는다)."""
         work = site.marks.work
         if work is None:
             return {"state": "idle", "done": 0, "total": 0}
         view = work.view()
         if view["state"] != "running" and work.fresh:
             work.fresh = False
-            site.builder.basis = site.marks.cached_basis()
-            site.builder._prices.clear()
-            site.builder._priced.clear()
             site.refresh()
         return view
 
@@ -504,7 +526,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- POST
 
     def _read_body(self):
-        """요청 본문(Content-Length만큼). 크기가 없거나 숫자가 아니거나 0이거나 MAX_BODY를 넘으면 읽지 않고 None.
+        """요청 본문(Content-Length만큼). 크기가 없거나 숫자가 아니거나 0이거나 MAX_BODY(정규식은 regexes.MAX_BODY)를 넘으면 읽지 않고 None.
 
         어떤 응답을 하든 답하기 전에 부른다. 읽지 않은 본문을 남기고 연결을 닫으면(또는 본문이 닫은 뒤에 오면)
         Windows가 RST를 보내고, 받는 쪽은 이미 받은 응답까지 잃는다(ConnectionAbortedError, WinError 10053).
@@ -515,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             return None
-        if not 0 < size <= MAX_BODY:
+        if not 0 < size <= (regexes.MAX_BODY if urlsplit(self.path).path == "/api/regexes" else MAX_BODY):
             return None
         return self.rfile.read(size)
 
@@ -529,12 +551,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True, "message": "편집 서버를 껐습니다. 이 창은 닫아도 됩니다."})
             self.server.log("[편집 서버] 화면에서 끄기를 눌러 끕니다.")
             return self.server.stop()
-        if path not in ("/api/edit", "/api/bye", "/api/marks/make", "/api/marks/delete", "/api/marks/without"):
+        if path not in ("/api/edit", "/api/bye", "/api/marks/make", "/api/marks/delete", "/api/marks/without", "/api/regexes"):
             return self._error(404, "없는 주소입니다.")
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
             return self._error(415, "JSON으로 보내세요.")
         if raw is None:
-            return self._error(413, "요청이 너무 큽니다.")
+            return self._error(413, "한 번에 보낸 글이 너무 큽니다. 나눠서 넣으세요." if path == "/api/regexes" else "요청이 너무 큽니다.")
         try:
             body = json.loads(raw)
         except ValueError:
@@ -543,6 +565,8 @@ class Handler(BaseHTTPRequestHandler):
             with self.server.lock:
                 self.server.bye(str(body.get("page")) if isinstance(body, dict) else "")
             return self._send(200, {"ok": True})
+        if path == "/api/regexes":
+            return self._regexes(body)
         if path != "/api/edit":
             return self._marks(path, body)
         if not isinstance(body, dict) or body.get("op") not in OPS:
@@ -569,6 +593,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(503, f"기록을 고치지 못했습니다(잠시 뒤 다시): {err}")
         self.server.log(f"[편집] {body['op']}: {result['message']} ({result['ms']}ms)")
         return self._send(200, result)
+
+    def _regexes(self, body):
+        """[정규식] 고치기. 데이터 폴더의 목록 파일만 바꾼다. 기록(DB)과 상관없고 편집 기록에 남지 않는다."""
+        if self.server.regexes is None:
+            return self._error(404, "이 서버에서는 정규식을 고칠 수 없습니다.")
+        try:
+            with self.server.lock:
+                return self._send(200, regexes.run(self.server.regexes, body))
+        except regexes.RegexError as err:
+            return self._error(409, str(err))
+        except OSError as err:
+            self.server.log(f"[정규식] {err}")
+            return self._error(500, f"정규식 목록을 저장하지 못했습니다: {err}")
 
     def _marks(self, path, body):
         """[숫자 알려 주기]: 익히기(문제가 없으면 데이터 폴더에 저장)와 지우기. 기록(DB)은 고치지 않는다(되돌리기 없음)."""

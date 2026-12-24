@@ -205,7 +205,8 @@
       box.textContent = "그림 없음";
       return box;
     }
-    const g = cap.grid, cell = Math.round(g.pitch), scale = THUMB / cell;
+    const g = cap.grid, cell = Math.round(g.pitch);
+    const scale = THUMB / (cell * Math.max(c.rows || 1, c.cols || 1));      // 여러 칸짜리는 통째로 보이게 줄인다
     const x = Math.round(g.x + c.col * g.pitch), y = Math.round(g.y + c.row * g.pitch);
     const img = h("img", { src: cap.image_url, alt: "", loading: "lazy", decoding: "async",
       width: String(Math.round(cap.width * scale)), height: String(Math.round(cap.height * scale)) });

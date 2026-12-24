@@ -5,6 +5,7 @@
 데이터 폴더는 시험마다 임시 폴더(POE2_TRACKER_DATA)."""
 import json
 import os
+import random
 import shutil
 import sqlite3
 import sys
@@ -13,10 +14,11 @@ import unittest
 from unittest import mock
 
 from tracker import inventory, marks_files, marks_learn as ml, paths
-from tracker.marks import MarkReader, NoGlyphs
+from tracker.marks import MarkReader, NoGlyphs, crisp_height
 from tracker.grid import Grid
 from tracker.png import write_png
 
+import noisy_fixture
 from made_glyphs import MADE, NO_REAL, REAL
 from test_editserver import ServerBase
 
@@ -25,6 +27,7 @@ with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
     CFG = json.load(f)
 
 CELL = 53
+CRISP = crisp_height(CFG, CELL)     # 확인한 칸 크기에서 또렷한 픽셀만 볼 때의 획 높이
 NAVY = (8, 10, 40)
 WHITE = (240, 240, 236)
 BLACK = (0, 0, 0)
@@ -236,6 +239,136 @@ class IncompleteProfiles(unittest.TestCase):
             if len(missing) == 1:
                 self.assertGreater(right, 15, missing)      # 다 모름으로 두는 것은 아니다
             self.assertIn(reader.count(rows, *pic.origin(len(texts) % 8, len(texts) // 8)), (None, 1))
+
+    def busy(self, texts, seed=3, black=0, tint=0, marks=()):
+        """실제 캡처에서 본 성질을 흉내 낸 칸들: 아이콘이 칸을 채우고, 숫자 바로 옆까지 어두운 그늘과 색이 있는 밝은 무늬가
+        온다. 글자만 무채색이고 테두리만 아주 검다. black: 테두리의 밝기, tint: 글자 획의 색 치우침."""
+        rng = random.Random(seed)
+        pic = Picture(8, (len(texts) + 7) // 8)
+        for i, text in enumerate(texts):
+            cx, cy = pic.origin(i % 8, i // 8)
+            for y in range(1, CELL - 1):
+                for x in range(1, CELL - 1):
+                    light = rng.random() < 0.45
+                    v = rng.randrange(120, 200) if light else rng.randrange(12, 50)
+                    pic.px[cy + y][cx + x] = (v, max(0, v - 30), max(0, v - 60 if light else v - 9))
+            before = [list(r) for r in pic.px]
+            x = cx + 4
+            for ch in text:
+                pic.glyph(ch, x, cy + 4)
+                x += len(LETTERS.glyphs[ch][0]) - LETTERS.overlap
+            if marks:
+                right = cx + 48
+                for ch in reversed(marks[i]):
+                    right -= len(LETTERS.glyphs[ch][0])
+                    pic.glyph(ch, right, cy + 46 - len(LETTERS.glyphs[ch]))
+                    right += 1
+            ink = {(x, y) for y, row in enumerate(pic.px) for x, c in enumerate(row) if c == WHITE and before[y][x] != WHITE}
+            edge = {(x + dx, y + dy) for x, y in ink for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))} - ink
+            for y, row in enumerate(pic.px):
+                for x, c in enumerate(row):
+                    if (x, y) in ink:
+                        row[x] = (WHITE[0], WHITE[1] - tint, WHITE[2] - tint)
+                    elif (x, y) in edge or c != before[y][x]:       # 게임은 획을 빈틈없이 두른다
+                        row[x] = (black,) * 3
+        return pic
+
+    def test_known_digits_are_read_over_a_busy_icon(self):
+        """빠진 숫자가 있어도 아는 숫자는 요란한 아이콘 위에서 읽는다. 빠진 숫자가 든 칸은 여기서도 모름이다."""
+        texts = ["1", "2", "4", "5", "10", "12", "20", "41", "54", "106", "250", "1000", "3", "8", "13", "38", "81", "308", "1", "1"]
+        for seed in (1, 2, 3):
+            pic = self.busy(texts, seed)
+            rows = pic.rows_rgba()
+            reader = MarkReader(self.profile_without("38", ""), CELL, CRISP)
+            got = [reader.count(rows, *pic.origin(i % 8, i // 8)) for i in range(len(texts))]
+            for text, n in zip(texts, got):
+                with self.subTest(seed=seed, text=text):
+                    self.assertIn(n, (None,) if set(text) & set("38") else (None, int(text)))
+            self.assertGreaterEqual(sum(n is not None for n in got), 12, got)       # 아는 숫자만 든 칸은 14칸
+
+    def test_blurred_text_is_judged_the_old_way(self):
+        """테두리가 아주 검지 않거나 글자에 색이 도는 화면: 또렷한 픽셀로 가리지 못하므로 전과 같이 의심하고, 틀리지 않는다."""
+        texts = ["1", "2", "10", "38", "8", "13", "250", "3"]
+        for black, tint in ((30, 0), (0, 12), (30, 12)):
+            pic = self.busy(texts, black=black, tint=tint)
+            reader = MarkReader(self.profile_without("38", ""), CELL, CRISP)
+            for i, text in enumerate(texts):
+                with self.subTest(black=black, tint=tint, text=text):
+                    self.assertIsNone(reader.count_line.crisp(pic.rows_rgba(), *pic.origin(i, 0)))
+                    self.assertIn(reader.count(pic.rows_rgba(), *pic.origin(i, 0)), (None,) if set(text) & set("38") else (None, int(text)))
+
+    def test_no_grade_over_a_busy_icon_is_sure(self):
+        """개수가 또렷하면 등급이 없는 칸을 아이콘의 무늬 때문에 모름으로 두지 않는다. 있는 등급은 그대로 읽는다."""
+        marks = ["", "II", "", "III", "", "", "II", ""]
+        reader = MarkReader(self.profile_without("", "IVX"), CELL, CRISP)
+        for seed in (1, 2, 3):
+            pic = self.busy(["5"] * 8, seed, marks=marks)
+            got = [reader.mark(pic.rows_rgba(), *pic.origin(i, 0)) for i in range(8)]
+            self.assertEqual(got, marks)
+
+    def test_grade_touching_a_pale_picture_is_never_misread(self):
+        """등급 글자가 뒤의 밝은 무채색 그림과 모서리로만 닿아도 낮은 등급이나 '표시 없음'으로 읽지 않는다(모름은 된다)."""
+        reader = MarkReader(self.profile_without("", "IVX"), CELL, CRISP)
+        right = 0
+        for radius in ((10, 8), (16, 12), (22, 16)):
+            for seed in (1, 2):
+                rng = random.Random(seed)
+                marks = [rng.choice(("", "II", "III", "V", "X")) for _ in range(24)]
+                pic = Picture(8, 3)
+                edge, ink = set(), set()
+                for i, mark in enumerate(marks):
+                    cx, cy = pic.origin(i % 8, i // 8)
+                    bx, by = cx + 34 + rng.randrange(-4, 5), cy + 38 + rng.randrange(-4, 5)
+                    for y in range(cy + 1, cy + CELL - 1):
+                        for x in range(cx + 1, cx + CELL - 1):
+                            pale = ((x - bx) / radius[0]) ** 2 + ((y - by) / radius[1]) ** 2 < 1
+                            v = rng.randrange(160, 181)
+                            pic.px[y][x] = tuple(v + rng.randrange(9) for _ in range(3)) if pale else (2, 2, 29)
+                    at = [("5", cx + 4, cy + 4)]
+                    right_end = cx + 48
+                    for ch in reversed(mark):
+                        right_end -= len(LETTERS.glyphs[ch][0])
+                        at.append((ch, right_end, cy + 46 - len(LETTERS.glyphs[ch])))
+                        right_end += 1
+                    ink |= {(x + dx, y + dy) for ch, x, y in at for dy, line in enumerate(LETTERS.glyphs[ch])
+                            for dx, c in enumerate(line) if c == "#"}
+                edge = {(x + dx, y + dy) for x, y in ink for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))} - ink
+                for some, color in ((edge, (0, 0, 0)), (ink, WHITE)):       # 대각선 이웃으로는 그림이 비친다
+                    for x, y in some:
+                        pic.px[y][x] = color
+                rows = pic.rows_rgba()
+                for i, mark in enumerate(marks):
+                    got = reader.mark(rows, *pic.origin(i % 8, i // 8))
+                    with self.subTest(radius=radius, seed=seed, i=i, mark=mark):
+                        self.assertIn(got, (None, mark))
+                    right += got == mark
+        self.assertGreater(right, 70)       # 144칸을 다 모름으로 두는 것은 아니다
+
+    def test_unchecked_cell_size_is_judged_the_old_way(self):
+        """실제 화면으로 확인하지 않은 칸 크기에서는 또렷한 픽셀로 의심을 줄이지 않는다(사용자 결정 2026-12-24)."""
+        self.assertEqual([crisp_height(CFG, n) for n in (39, 70, 105)], [None] * 3)
+        self.assertAlmostEqual(CRISP, 11)
+        self.assertIsNotNone(crisp_height(CFG, 52))
+        self.assertIsNone(ml.layouts(CFG, 70)["count"].crisp)
+        pic = self.busy(["5"])
+        self.assertIsNone(MarkReader(LETTERS.profile, CELL).count_line.crisp(pic.rows_rgba(), *pic.origin(0, 0)))
+
+    def test_digits_are_learned_over_a_busy_icon(self):
+        texts = [t for t, _ in FIRST] + ["2", "4", "6", "8", "9"]
+        pic = self.busy(texts)
+        items = [(i, pic.rows_rgba(), *pic.origin(i % 8, i // 8), "count", t) for i, t in enumerate(texts)]
+        lay = ml.layouts(CFG, CELL)
+        cuts, bad = ml.cut_all(items, lay)
+        self.assertEqual(bad, [])
+        profile, _ = ml.build(CELL, cuts, lay, "now")
+        self.assertEqual(sorted(profile["count"]["glyphs"]), list("0123456789"))
+
+    def test_same_digits_that_touch_are_cut_evenly(self):
+        """0끼리 닿은 것은 똑같이 나눈다(0의 가운데가 닿은 자리보다 이음이 적다)."""
+        zero = {(x, y) for x in range(6) for y in range(11) if x in (0, 5) or y in (0, 10)}
+        piece = ml.Piece(zero | {(x + 6, y) for x, y in zero} | {(x + 12, y) for x, y in zero})
+        got = ml.split(ml.Found([piece], True, None), 3, ml.layouts(CFG, CELL)["count"], "000", {"1": 4})
+        self.assertEqual([(p.x0, p.x1) for p in got], [(0, 5), (6, 11), (12, 17)])
 
     def test_no_digit_at_all_reads_nothing(self):
         reader = MarkReader(self.profile_without("0123456789", ""), CELL)
@@ -560,6 +693,97 @@ class DeskFlowGameGlyphs(GameGlyphs, DeskFlow):
     pass
 
 
+class Scene:
+    """noisy_fixture의 장면을 make_db에 넣을 모양으로."""
+
+    def __init__(self, seed, **how):
+        self.rows, self.g, self.truth, self.equipment, self.plates = noisy_fixture.scene(random.Random(seed), letters=LETTERS, **how)
+
+    def grid(self):
+        return {"x": self.g.x, "y": self.g.y, "pitch": float(self.g.pitch), "cols": self.g.cols, "rows": self.g.rows, "left": 0, "top": 0}
+
+    def save(self, path):
+        write_png(path, len(self.rows[0]) // 4, len(self.rows), self.rows)
+
+
+class OnlyDigitsAreAsked(TempData):
+    """무기 자루의 빛나는 부분처럼 숫자가 아닌 밝은 조각은 물어볼 칸에 넣지 않는다."""
+    how = ({"cell": 53}, {"cell": 53, "noise": 8}, {"cell": 71})
+
+    def scan(self, scenes, cfg=CFG):
+        images = os.path.join(self.tmp, "captures")
+        os.makedirs(images, exist_ok=True)
+        path = os.path.join(self.tmp, f"runs{len(os.listdir(self.tmp))}.sqlite")
+        self.store = make_db(path, scenes, images)
+        self.addCleanup(self.store.db.close)
+        return ml.scan(self.store.db, images, cfg)
+
+    @staticmethod
+    def spots(got):
+        return {(c["capture_id"], c["row"], c["col"]) for c in got["cells"]}
+
+    def test_equipment_and_plates_are_never_asked_and_no_digit_is_lost(self):
+        for how in self.how:
+            scenes = [Scene(seed, equipment=6, plates=5, **how) for seed in (1, 2, 3)]
+            lay = ml.layouts(CFG, how["cell"])["count"]
+            seen, usable = 0, set()
+            for i, s in enumerate(scenes, 1):
+                for row, col in s.equipment | s.plates:
+                    f = ml.find_line(s.rows, *s.g.origin(col, row), lay)
+                    seen += f is not None and f.clear
+                usable |= {(i, r, c) for (r, c), text in s.truth.items()
+                           if not ml.cut_cell(s.rows, *s.g.origin(c, r), lay, text).why}
+            with self.subTest(how=how):
+                self.assertGreater(seen, 3)             # 걸러지지 않으면 물었을 칸이 있는 그림이다
+                asked = self.spots(self.scan(scenes))
+                self.assertEqual(asked - {(i, *at) for i, s in enumerate(scenes, 1) for at in s.truth}, set())
+                self.assertEqual(usable - asked, set())
+
+    def test_equipment_missed_as_a_block_is_still_not_asked(self):
+        scenes = [Scene(seed, equipment=6, plates=5) for seed in (1, 2, 3)]
+        got = self.scan(scenes, dict(CFG, large_items={"enabled": False}))
+        self.assertEqual(self.spots(got) - {(i, *at) for i, s in enumerate(scenes, 1) for at in s.truth}, set())
+
+    def test_cells_the_analysis_left_out_are_not_asked(self):
+        self.scan([paint(FIRST)])
+        db = self.store.db
+        db.execute("UPDATE captures SET excluded='[[0, 0, \"tablet\"], [1, 0, \"large\", 1, 2]]'")
+        db.execute("INSERT INTO rewards (capture_id, row, col, count, item_id, category, name) VALUES (1, 1, 1, 5, 'a', 'Currency', 'a')")
+        asked = self.spots(ml.scan(db, os.path.join(self.tmp, "captures"), CFG))
+        self.assertEqual({(r, c) for _, r, c in asked}, {(i // 5, i % 5) for i in range(10)} - {(0, 0), (1, 0)})     # 아이템으로 아는 칸은 남는다
+
+    def test_unlearned_notice_ignores_equipment(self):
+        lay, reader = ml.layouts(CFG, 53)["count"], MarkReader(dict(LETTERS.profile, count=dict(
+            LETTERS.profile["count"], glyphs={c: g for c, g in LETTERS.profile["count"]["glyphs"].items() if c != "7"})), 53)
+        for seed in (1, 2, 3):
+            s = Scene(seed, equipment=6, plates=0, counts=["17", "7", "2"])
+            hit = {at for at in s.equipment | set(s.truth) if ml.unlearned(s.rows, *s.g.origin(at[1], at[0]), lay, reader)}
+            self.assertEqual(hit & s.equipment, set())
+            self.assertIn("7", {s.truth[at] for at in hit})
+
+    def test_slanted_bar_is_not_a_digit(self):
+        h = ml.layouts(CFG, 53)["count"].ink_height
+        for step in (-0.9, -0.5, 0.5, 0.9):
+            for thick in (2, 3):
+                bar = ml.Piece({(20 + round(step * y) + x, y) for y in range(h) for x in range(thick)})
+                self.assertTrue(ml.slanted(bar, h), (step, thick))
+        for ch in "0123456789":
+            self.assertFalse(ml.slanted(ml.Piece(set(ml._template_shape(LETTERS.glyphs[ch])[2])), h), ch)
+
+    def test_wide_shapes_are_marked(self):
+        got = self.scan([paint([("34", ""), ("3", ""), ("4", "")])])
+        self.assertEqual(got["wide"], [])
+        pic = Picture(1, 1).item(0, 0, "34", overlap=4)          # 닿아 한 조각이 된 두 숫자
+        got = self.scan([pic])
+        self.assertEqual([len(c["shapes"]) for c in got["cells"]], [1])
+        self.assertEqual(got["wide"], got["cells"][0]["shapes"])
+
+
+@unittest.skipUnless(REAL, NO_REAL)
+class OnlyDigitsAreAskedGameGlyphs(GameGlyphs, OnlyDigitsAreAsked):
+    pass
+
+
 class WithoutWarnings(unittest.TestCase):
     """'모양 없이 분석'을 고르기 전과 켠 뒤에, 개수를 적기 전까지 시간당 가치가 낮게 나온다는 것을 알린다(#53 다시 리뷰)."""
 
@@ -615,12 +839,11 @@ class Endpoints(ServerBase):
         self.desk.work.view.return_value = {"state": "running", "done": 1, "total": 3}
         self.desk.work.fresh = True
         self.assertEqual(self.base.get("/api/marks/work"), (200, {"state": "running", "done": 1, "total": 3}))
-        self.desk.cached_basis.assert_not_called()
         self.desk.work.view.return_value = {"state": "done", "captures": 3}
-        self.desk.cached_basis.return_value = self.server.site.builder.basis
-        for _ in range(2):          # 끝난 뒤 한 번만 새로 읽는다
-            self.assertEqual(self.base.get("/api/marks/work")[1]["state"], "done")
-        self.desk.cached_basis.assert_called_once_with()
+        with mock.patch.object(self.server.site, "refresh") as refresh:
+            for _ in range(2):          # 끝난 뒤 한 번만 새로 읽는다
+                self.assertEqual(self.base.get("/api/marks/work")[1]["state"], "done")
+        refresh.assert_called_once_with()
         self.assertEqual(self.base.get("/api/marks/cells?cell=71")[0], 200)
         self.desk.cells.assert_called_with(71)
         self.assertEqual(self.base.get("/api/marks/cells")[0], 200)

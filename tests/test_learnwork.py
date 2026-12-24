@@ -103,6 +103,25 @@ class Waiting(Base):
         self.assertEqual(got, [28, 34, 5, None, 2])
         self.assertEqual(w.store.db.execute("SELECT unknown FROM captures ORDER BY id LIMIT 1").fetchone()[0], 0)
 
+    def test_cells_read_by_an_older_version_are_read_again_once(self):
+        """읽는 방법이 나아지기 전에 분석한 캡처: 숫자를 더 익히지 않아도 모름 칸을 한 번 다시 읽는다."""
+        w = self.world()
+        self.teach(w)
+        w.capture(CELLS)
+        with mock.patch("tracker.actions.now_text", lambda: "2026-12-09 22:10:00"):
+            self.assertEqual(self.ask()["captures"], 1)
+            self.assertIn("crisp", w.store.db.execute("SELECT judged FROM captures").fetchone()[0].split(","))
+            w.store.db.execute("UPDATE rewards SET count=NULL WHERE col=0")
+            w.store.db.execute("UPDATE rewards SET source='user' WHERE row=1")
+            w.store.db.commit()
+            self.assertEqual(self.ask()["again"], 0)
+            w.store.db.execute("UPDATE captures SET judged='waystone'")
+            w.store.db.commit()
+            self.assertEqual(self.ask()["again"], 1)
+            self.assertEqual(self.ask()["again"], 0)
+        self.assertEqual(self.counts(w), {(0, 0): 28, (0, 1): 34, (1, 0): None})
+        self.assertEqual(w.store.db.execute("SELECT judged FROM captures").fetchone()[0], "crisp,waystone")
+
     def test_nothing_is_done_inside_a_map(self):
         w = self.world()
         w.capture(CELLS)
