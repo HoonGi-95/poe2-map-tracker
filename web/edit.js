@@ -30,13 +30,18 @@
   let ended = false;          // [편집 끝내기]로 껐는지
   let rev = null;             // 마지막으로 들은 기록의 rev
   let stale = false;          // 기록이 바뀌었는데 아직 다시 그리지 않음
-  let checking = false;
+  let checking = null;        // 묻는 중인 ping
   let toast = null;
+  let covered = false;        // 꺼졌다는 알림을 본문의 같은 안내 때문에 감췄는지
 
   const api = () => window.TrackerAPI.editing;
   const h = (...a) => ctx.h(...a);
 
   const label = (b) => window.TrackerAPI.batchLabel(b.id, b.name);
+
+  // 편집 서버가 꺼지면 누를 수 없는 단추들: 서버에 무엇을 시키는 단추는 모두 data-edit를 단다(이 파일의 button()은 저절로).
+  // 다른 파일의 화면은 TrackerEdit.mark로 단다
+  const mark = (b) => { b.setAttribute("data-edit", ""); return b; };
 
   // ---- 대화 상자(브라우저의 confirm 대신 화면 안의 <dialog>)
 
@@ -183,6 +188,7 @@
 
   // ---- 고친 뒤: 알림 줄(되돌리기)과 다시 그리기
 
+  // undoId: 편집 기록의 번호, 또는 되돌리는 함수(편집 기록에 남지 않는 것. {message}를 돌려준다)
   function showToast(text, undoId, kind) {
     if (!toast) {
       toast = h("div", { class: "edit-toast", role: "status", "aria-live": "polite" });
@@ -192,14 +198,26 @@
     if (undoId) {
       const b = h("button", { type: "button", class: "btn btn-small", text: "되돌리기" });
       b.addEventListener("click", () => undo(undoId, b));
-      parts.push(b);
+      parts.push(mark(b));
     }
     const x = h("button", { type: "button", class: "btn btn-small btn-quiet", "aria-label": "알림 닫기", text: "닫기" });
     x.addEventListener("click", () => { toast.hidden = true; });
     parts.push(x);
     toast.className = `edit-toast${kind ? ` ${kind}` : ""}`;
     toast.replaceChildren(...parts);
-    toast.hidden = false;
+    toast.hidden = covered = false;
+    settle();
+  }
+
+  // 서버가 꺼진 뒤: 본문에 꺼졌다는 안내(.server-off)가 있으면 알림 줄은 감추고, 그런 안내가 없는 화면으로 가면 다시 보인다
+  function settle() {
+    if (alive || !toast) return;
+    if (document.querySelector("#main .server-off")) {
+      covered = covered || !toast.hidden;
+      toast.hidden = true;
+    } else if (covered) {
+      toast.hidden = covered = false;
+    }
   }
 
   async function done(result, goto) {
@@ -215,7 +233,7 @@
   async function undo(id, btn) {
     if (btn) btn.disabled = true;
     try {
-      const res = await api().undo(id);
+      const res = await (typeof id === "function" ? id() : api().undo(id));
       showToast(res.message, null);
       await ctx.reload();
     } catch (err) {
@@ -245,7 +263,7 @@
     const b = h("button", { type: "button", class: `btn btn-small${cls ? ` ${cls}` : ""}`, text });
     b.disabled = !alive;
     b.addEventListener("click", onClick);
-    return b;
+    return mark(b);
   }
 
   function lockedNote(text) {
@@ -462,7 +480,8 @@
         h("td", null, rewardName(w)),
         h("td", { class: "num", text: w.count === null ? "모름" : ctx.fmt.int(w.count) }),
         h("td", { class: "muted small nowrap", title: "캡처에서 보상을 읽는 영역의 행·열", text: w.row >= 0 ? `${w.row + 1}행 ${w.col + 1}열${(w.rows || 1) * (w.cols || 1) > 1 ? ` (${w.cols}x${w.rows}칸)` : ""}` : "-" }),
-        h("td", null, w.source === "manual" ? h("span", { class: "tag edited", text: "손으로 추가" }) : w.source === "edited" ? h("span", { class: "tag edited", text: "수정됨" }) : null),
+        h("td", null, w.source === "manual" ? h("span", { class: "tag edited", text: "손으로 추가" }) : w.source === "edited" ? h("span", { class: "tag edited", text: "수정됨" })
+          : w.remembered ? h("span", { class: "tag", title: "전에 같은 그림에 답한 아이템입니다. 틀렸으면 여기서 고치고, [정리할 것] → [답한 그림]에서 그 답을 지우세요.", text: "답한 그림" }) : null),
         h("td", { class: "edit-actions" },
           button(w.item_id ? "아이템 바꾸기" : "아이템 정하기", () => dialog(w.item_id ? "아이템 바꾸기" : "알아보지 못한 칸의 아이템 정하기", {
             text: w.row >= 0 ? `캡처의 ${w.row + 1}행 ${w.col + 1}열 칸입니다.` : null,
@@ -498,7 +517,7 @@
     const list = edits.length ? h("ol", { class: "edit-log" }, edits.map((e) => h("li", { class: e.undone_at ? "undone" : null },
       h("span", { class: "num muted", text: stamp(e.at) }), " ", h("span", { text: e.summary }),
       undoSlot(e, () => {
-        const b = h("button", { type: "button", class: "btn btn-small", text: "되돌리기" });
+        const b = mark(h("button", { type: "button", class: "btn btn-small", text: "되돌리기" }));
         b.addEventListener("click", async () => {
           b.closest("dialog").close();
           b.closest("dialog").remove();
@@ -515,9 +534,9 @@
   function footer() {
     const foot = document.getElementById("foot");
     if (!foot || foot.querySelector(".edit-foot")) return;
-    const log = h("button", { type: "button", class: "btn btn-small", text: "편집 기록" });
+    const log = mark(h("button", { type: "button", class: "btn btn-small", text: "편집 기록" }));
     log.addEventListener("click", showLog);
-    const stop = h("button", { type: "button", class: "btn btn-small btn-quiet", text: "편집 끝내기" });
+    const stop = mark(h("button", { type: "button", class: "btn btn-small btn-quiet", text: "편집 끝내기" }));
     stop.addEventListener("click", async () => {
       try {
         const res = await api().shutdown();
@@ -528,13 +547,14 @@
       }
     });
     foot.append(h("p", { class: "edit-foot" }, log, " ", stop,
-      h("span", { class: "muted small", text: " 편집 서버는 이 화면을 닫으면 저절로 꺼집니다." })));
+      h("span", { class: "muted small edit-foot-note", text: " 편집 서버는 이 화면을 닫으면 저절로 꺼집니다." })));
   }
 
   function dead(text) {
     alive = false;
-    for (const b of document.querySelectorAll(".edit-bar button, .edit-rewards button, .edit-add button, .edit-foot button, .edit-recent button, .blist-add button, .uk-actions button, .row-del")) b.disabled = true;
-    showToast(text || "편집 서버가 꺼졌습니다. 고치려면 오버레이의 [통계]로 다시 여세요.", null, "warn");
+    for (const b of document.querySelectorAll("[data-edit], .uk-actions button")) b.disabled = true;
+    for (const x of document.querySelectorAll(".edit-foot-note")) x.hidden = true;      // 이미 꺼졌다
+    showToast(text || window.TrackerAPI.SERVER_OFF, null, "warn");
   }
 
   const meta = (name) => {
@@ -542,28 +562,31 @@
     return el ? el.getAttribute("content") : null;
   };
 
-  async function check() {
-    if (checking) return;
-    checking = true;
+  // 서버에 한 번 물어본다. 닿으면 참, 꺼졌으면 거짓, 이미 묻는 중이면 그 답
+  function check() {
+    if (!checking) checking = look().finally(() => { checking = null; });
+    return checking;
+  }
+
+  async function look() {
     const mine = meta("tracker-server");
     let res = null;
     try {
       res = await api().ping(PAGE, mine, document.visibilityState !== "hidden");
     } catch (err) {
       if (alive) dead(null);
-      return;
-    } finally {
-      checking = false;
+      return false;
     }
-    if (!mine || !res.server) return;
+    if (!mine || !res.server) return true;
     if (res.server !== mine || !alive) {        // 새 서버로 바뀌었거나, 끊겼다가 다시 응답한다
       if (res.server !== mine && /^#\//.test(res.view || "")) window.location.hash = res.view;
       window.location.reload();
-      return;
+      return true;
     }
     if (rev === null) rev = meta("tracker-rev");
     if (String(res.rev) !== rev) { rev = String(res.rev); stale = true; }
     if (stale) redraw();
+    return true;
   }
 
   // 바뀐 기록을 다시 그린다. 사용자가 적거나 고르는 중이면 두었다가 다음 확인 때 다시 본다
@@ -590,6 +613,7 @@
     check();
     setInterval(() => { if (!ended) check(); }, PING_MS);   // 끊긴 뒤에도 본다. 새 서버가 떴으면 이 창을 이어 쓴다
     window.addEventListener("focus", check);
+    window.TrackerAPI.onLost(() => { if (alive) check(); });    // 요청 하나가 닿지 못했다. 정말 꺼졌는지 바로 확인한다
     document.addEventListener("visibilitychange", () => { if (document.visibilityState !== "hidden") check(); });
     window.addEventListener("pagehide", () => { if (alive) api().bye(PAGE); });
   }
@@ -600,17 +624,24 @@
       ctx = c;
       shown = view;
       if (!started) { started = true; footer(); heartbeat(); }
+      settle();
       if (!api()) return;
       if (view === "batches") batchesView(res);
       else if (view === "batch") batchView(res);
       else if (view === "run") runView(res);
       else if (view === "todo") todoView();
     },
+    /** 서버에 닿는지 지금 확인한다(Promise: 꺼졌으면 거짓). 아직 화면을 그린 적이 없으면 확인하지 않고 참 */
+    check: () => (started ? check() : Promise.resolve(true)),
+    /** 화면을 decorate 없이 바꿨을 때: 꺼졌다는 안내가 두 번 보이지 않게 맞춘다 */
+    settle,
     /** 편집 서버가 응답하는지(꺼졌으면 다른 화면도 고치기 단추를 내놓지 않는다) */
     alive: () => alive,
+    /** 서버에 무엇을 시키는 단추에 단다: 서버가 꺼지면 눌리지 않는다. 그 단추를 돌려준다 */
+    mark,
     /** 다른 화면이 쓰는 대화 상자(위 dialog). 화면을 그린 뒤(decorate)에만 */
     dialog: (title, opts) => dialog(title, opts),
-    /** 고친 뒤의 알림 줄. editId가 있으면 [되돌리기](되돌린 뒤 지금 화면을 다시 그린다) */
+    /** 고친 뒤의 알림 줄. editId(또는 되돌리는 함수)가 있으면 [되돌리기](되돌린 뒤 지금 화면을 다시 그린다) */
     notify(text, editId) {
       if (ctx) showToast(text, editId);
     },

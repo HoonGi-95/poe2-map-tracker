@@ -1042,7 +1042,7 @@
         inTotals(r) && priced ? h("span", { class: "note num", text: ` ${fmtChaos(r.chaos)} 카오스` }) : null), masterTag(masterName(res.masters, r.master)), runTags(r)),
       why ? h("p", { class: "notice warn", text: why }) : null,
       counted ? (chips.children.length ? chips : h("p", { class: "muted", text: r.analyzed ? "알아본 아이템이 없습니다." : "분석한 뒤에 보입니다." })) : null,
-      counted && outText(r.excluded_kinds) ? h("p", { class: "muted small got-out", title: "캡처에 찍힌 이것들은 보상으로 세지 않습니다. 자리는 아래 캡처 화면에서 점선으로 보입니다.",
+      counted && outText(r.excluded_kinds) ? h("p", { class: "muted small got-out", title: "캡처에 찍힌 이것들은 보상으로 세지 않습니다. 붉은 바탕 장비는 확인하지 않았거나 지금 쓸 수 없는 장비, 답한 그림은 전에 '보상 아님'으로 답한 것입니다. 자리는 아래 캡처 화면에서 점선으로 보입니다.",
         text: outText(r.excluded_kinds) }) : null,
       r.waystone_info || r.waystone ? h("div", { class: "tablet-line" }, h("p", null, h("b", { text: "경로석" }),
         h("span", { class: "muted", text: ` · ${r.waystone_info ? waystoneShort(r.waystone_info) : "원문만"}` })), fold("waystone", "옵션 보기", () => waystoneCards(r), "fold-inline"))
@@ -1251,16 +1251,14 @@
     return frame;
   }
 
-  // 보상에서 뺀 것: 종류마다 센 것 { waystone: 2, large: 1 }을 "경로석 2칸, 장비 1개 뺌"으로(tracker/report.py excluded_text와 같다)
-  const OUT_NAMES = { waystone: "경로석", tablet: "서판", jewel: "주얼" };
+  // 보상에서 뺀 것: 종류마다 센 것 { waystone: 2, large: 1 }을 "뺀 것 3: 경로석 2 · 장비 1"로(tracker/report.py excluded_text와 같다)
+  const OUT_NAMES = { waystone: "경로석", tablet: "서판", jewel: "주얼", unusable: "붉은 바탕 장비", remembered: "답한 그림" };
   const outKinds = (out) => out.reduce((a, x) => Object.assign(a, { [x.kind]: (a[x.kind] || 0) + 1 }), {});
   const smallOut = (kinds) => [...Object.keys(OUT_NAMES), ...Object.keys(kinds).filter((k) => !OUT_NAMES[k] && k !== "large").sort()].filter((k) => kinds[k]);
   function outText(kinds) {
     kinds = kinds || {};
-    const small = smallOut(kinds);
-    const parts = [small.length ? `${small.map((k) => OUT_NAMES[k] || k).join("·")} ${fmtInt(small.reduce((a, k) => a + kinds[k], 0))}칸` : null,
-      kinds.large ? `장비 ${fmtInt(kinds.large)}개` : null].filter(Boolean);
-    return parts.length ? `${parts.join(", ")} 뺌` : "";
+    const parts = [...smallOut(kinds).map((k) => [OUT_NAMES[k] || k, kinds[k]]), ...(kinds.large ? [["장비", kinds.large]] : [])];
+    return parts.length ? `뺀 것 ${fmtInt(parts.reduce((a, p) => a + p[1], 0))}: ${parts.map(([name, n]) => `${name} ${fmtInt(n)}`).join(" · ")}` : "";
   }
   const outNote = (out) => {
     const kinds = outKinds(out);
@@ -1381,6 +1379,11 @@
     d.missing ? button("#/glyphs", `${TEACH} →`)
       : h("p", { class: "sub" }, "해상도를 바꿨거나 개수를 자주 틀리면 ", goLink({ class: "link", href: "#/glyphs", text: "숫자 다시 알려 주기 →" })));
     const parts = [h("h2", { class: "sr", tabindex: "-1", text: "정리할 것" }), h("div", { class: "grid g2" }, cells, runs)];
+    if (views.answers && api.editing) {
+      parts.push(h("section", { class: "card", "data-card": "answers" }, h("h3", { text: "답한 그림" }),
+        h("p", { class: "sub", text: "알아보지 못한 칸에 한 번 답하면 그 그림을 기억해, 다음부터 같은 그림은 묻지 않고 같은 답으로 처리합니다. 잘못 답한 것은 여기서 지우세요." }),
+        button("#/answers", "답한 그림 보기 →")));
+    }
     const recent = h("div");
     parts.push(h("section", { class: "card", "data-card": "edits" }, h("h3", { text: "최근에 고친 것" }), recent));
     if (!(window.TrackerEdit && api.editing)) recent.append(h("p", { class: "sub", text: "이 화면은 보기만 합니다. 고친 기록과 되돌리기는 오버레이의 [통계]로 연 화면에서 볼 수 있습니다." }));
@@ -1414,14 +1417,27 @@
 
   function errorView(err) {
     const status = err && err.status;
-    const title = status === 404 ? "찾는 기록이 없습니다." : "통계를 불러오지 못했습니다.";
     rec = null;
+    if (api.mode === "http" && status === 0) {      // 서버가 꺼졌다. 새 서버가 뜨면 edit.js의 ping이 알고 화면을 다시 읽는다
+      const off = h("div", null, h("div", { class: "view-head" }, h("h2", { tabindex: "-1", text: "지금은 볼 수 없습니다" })),
+        h("p", { class: "notice warn server-off", text: api.SERVER_OFF }));
+      $main.replaceChildren(off);
+      // 잠깐 닿지 못한 것이었거나 아직 ping을 보내지 않는 때(처음 열다가 끊김)에는 다시 읽을 길을 둔다
+      const again = () => { if (off.isConnected) off.append(h("p", { class: "actions" }, retry())); };
+      const edit = window.TrackerEdit;
+      if (edit && edit.settle) edit.settle();
+      if (!edit || !edit.check) again();
+      else edit.check().then((ok) => { if (ok !== false) again(); });
+      return;
+    }
+    const title = status === 404 ? "찾는 기록이 없습니다." : "통계를 불러오지 못했습니다.";
     $main.replaceChildren(h("div", { class: "view-head" }, h("h2", { tabindex: "-1", text: title })),
       h("p", { class: "notice crit", text: (err && err.message) || String(err) }),
       h("p", { class: "actions" },
         status === 404 ? [h("a", { class: "link", href: "#/records", text: "기록으로" }), h("a", { class: "link", href: "#/", text: "요약으로" })]
-          : h("button", { type: "button", class: "btn", onclick: () => { leagues = null; forgetData(); route(); } }, "다시 불러오기")));
+          : retry()));
   }
+  const retry = () => h("button", { type: "button", class: "btn", onclick: () => { leagues = null; forgetData(); route(); } }, "다시 불러오기");
 
   // 주소(#/...)를 화면 하나로 푼다. 손으로 고친 주소나 깨진 즐겨찾기도 올 수 있으므로,
   // 풀지 못하는 주소(깨진 % 인코딩, 숫자가 아닌 묶음·판 번호)는 404처럼 "찾는 기록이 없습니다"로 끝낸다

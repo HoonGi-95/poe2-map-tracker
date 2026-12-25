@@ -20,16 +20,24 @@
   const TRIES = 4;                // 얻은 것 없이 이만큼 물었으면 남은 숫자는 캡처에 없는 것으로 본다
 
   const key = (c) => `${c.capture_id}|${c.row}|${c.col}`;
-  // answers: 칸 -> {count, sure}. trail: 물어본 차례(이전 칸으로 돌아갈 때). fresh: 전에 익힌 것을 버리고 처음부터
-  const blank = () => ({ cell: null, step: "intro", answers: new Map(), skipped: new Set(), trail: [], at: null, fresh: false, result: null, doubt: 0 });
+  // answers: 칸 -> {count, sure, before}. sure: 되물었을 때 확인한 답(저장되어 다음에도 묻지 않는다). before: 이번에 친 것이 아니라 전에 저장한 답.
+  // settled: 서버가 이미 익히는 데 쓴 답(무엇을 익혔는지는 learned가 안다). learned: 이번에 저장해 익힌 숫자들(저장하기 전에는 null)
+  // wasted: 저장하기 전까지 물었지만 얻은 것이 없던 칸 수. trail: 물어본 차례(이전 칸으로 돌아갈 때). fresh: 전에 익힌 것을 버리고 처음부터
+  const blank = () => ({ cell: null, step: "intro", answers: new Map(), skipped: new Set(), trail: [], at: null, fresh: false, result: null, doubt: 0, learned: null, wasted: 0 });
   let state = blank();
 
   // ---- 무엇을 물을지
 
+  // 서버가 익힌 숫자
+  const taught = (res) => state.learned || (state.fresh ? [] : res.learned);
+
+  // 숫자를 가르치는 답: 아직 서버에 보내지 않았고, 보이는 조각보다 자릿수가 적지 않다(411을 41로 친 것은 4도 1도 가르치지 못한다)
+  const teaches = (a) => !a.settled && !(a.cell.shapes && a.count.length < a.cell.shapes.length);
+
   // 이미 익힌 숫자(전에 익힌 것과 이번에 친 것)
   function learned(res) {
-    const out = new Set(state.fresh ? [] : res.learned);
-    for (const a of state.answers.values()) for (const ch of a.count) out.add(ch);
+    const out = new Set(taught(res));
+    for (const a of state.answers.values()) if (teaches(a)) for (const ch of a.count) out.add(ch);
     return out;
   }
 
@@ -38,10 +46,10 @@
 
   // 물었지만 얻은 것이 없는 칸 수: 건너뛰었거나, 친 숫자를 모두 이미 두 칸에서 본 칸
   function futile(res) {
-    const seen = new Map(state.fresh ? [] : res.learned.map((d) => [d, TWICE]));
-    let n = 0;
+    const seen = new Map([...taught(res)].map((d) => [d, TWICE]));
+    let n = state.wasted;
     for (const c of state.trail) {
-      const a = state.answers.get(key(c)), digits = a ? [...new Set(a.count)] : [];
+      const a = state.answers.get(key(c)), digits = a && teaches(a) ? [...new Set(a.count)] : [];
       if (!digits.some((d) => (seen.get(d) || 0) < TWICE)) n += 1;
       for (const d of digits) seen.set(d, (seen.get(d) || 0) + 1);
     }
@@ -57,13 +65,13 @@
     const seen = new Map(), name = new Map(), passed = new Map(), often = new Map();
     const add = (map, k) => map.set(k, (map.get(k) || 0) + 1);
     const spots = new Map();
-    if (!state.fresh) for (const d of res.learned) seen.set(d, TWICE);
-    for (const a of state.answers.values()) for (const d of new Set(a.count)) add(seen, d);
+    for (const d of taught(res)) seen.set(d, TWICE);
+    for (const a of state.answers.values()) if (teaches(a)) for (const d of new Set(a.count)) add(seen, d);
     for (const c of res.cells) {
       const a = state.answers.get(key(c));
       for (const s of c.shapes) spots.set(s, (spots.get(s) || new Set()).add(`${c.row}|${c.col}`));
-      // 조각 수와 숫자 수가 다르면(글자가 닿음) 어느 조각이 무슨 숫자인지 몰라 물어본 것으로만 친다
-      if (a) c.shapes.forEach((s, i) => { if (a.count.length === c.shapes.length) name.set(s, a.count[i]); else passed.set(s, GIVE_UP); });
+      // 조각이 숫자보다 적으면(글자가 닿음) 어느 조각이 무슨 숫자인지 몰라 물어본 것으로만 친다. 많으면 잘못 친 답이라 그 모양을 다른 칸에서 묻는다
+      if (a) c.shapes.forEach((s, i) => { if (a.count.length === c.shapes.length) name.set(s, a.count[i]); else if (a.count.length > c.shapes.length) passed.set(s, GIVE_UP); });
       else if (state.skipped.has(key(c))) new Set(c.shapes).forEach((s) => add(passed, s));
     }
     for (const [s, at] of spots) often.set(s, at.size);
@@ -116,8 +124,8 @@
     const status = await ctx.api.marks();
     if (!ctx.alive()) return;
     if (!editing) {
-      ctx.main.replaceChildren(head, h("p", { class: "notice warn", text: ctx.api.mode === "http"
-        ? "통계 창이 프로그램과 이어져 있지 않습니다. 오버레이의 [통계]로 다시 여세요." : "이 화면은 보기만 합니다. 오버레이의 [통계]로 연 화면에서 할 수 있습니다." }));
+      ctx.main.replaceChildren(head, h("p", { class: "notice warn server-off", text: ctx.api.mode === "http"
+        ? window.TrackerAPI.SERVER_OFF : "이 화면은 보기만 합니다. 오버레이의 [통계]로 연 화면에서 할 수 있습니다." }));
       return;
     }
     ctx.main.replaceChildren(head, h("p", { class: "muted", role: "status", text: "캡처에서 숫자가 찍힌 칸을 찾는 중입니다… (몇 초)" }));
@@ -142,7 +150,7 @@
   }
 
   function load(res) {
-    for (const a of res.answers || []) if (a.count) state.answers.set(key(a), { count: String(a.count), sure: false, cell: a });
+    for (const a of res.answers || []) if (a.count) state.answers.set(key(a), { count: String(a.count), sure: a.sure === true, before: true, settled: true, cell: a });
   }
 
   function show(v) {
@@ -180,7 +188,7 @@
     }
     if (know && !next) {
       return [h("p", { class: "teach-lead", text: `${list(missing)}만 아직 모릅니다.` }),
-        h("p", { text: "그 숫자가 찍힌 칸이 아직 캡처에 없습니다. 나오면 요약 화면에서 알려 드립니다. 지금은 할 일이 없습니다." }),
+        h("p", { text: "그 숫자가 찍힌 칸을 아직 캡처에서 찾지 못했습니다. 나오면 요약 화면에서 알려 드립니다. 지금은 할 일이 없습니다." }),
         h("div", { class: "toolbar" }, button(v, "처음부터 다시 알려 주기", () => start(true)))];
     }
     return [h("p", { class: "teach-once", text: know ? "거의 다 됐습니다" : "처음 한 번만" }),
@@ -261,6 +269,11 @@
     }
     state.doubt = 0;
     if (state.result.saved) {
+      // 이제부터 아는 숫자는 서버가 익힌 것이다. 믿지 못해 쓰지 않은 답의 숫자는 다른 칸에서 다시 묻는다
+      state.wasted = futile(v.res);
+      state.trail = [];
+      state.learned = DIGITS.filter((d) => !state.result.missing.includes(d));
+      for (const a of state.answers.values()) a.settled = true;
       if (v.ctx.forget) v.ctx.forget();     // 다른 화면의 안내도 다시 받게
       try { v.status = await v.ctx.api.marks(); } catch (err) { /* 상태 표만 옛것으로 남는다 */ }
     }
@@ -289,17 +302,25 @@
       if (!/^[1-9][0-9]{0,3}$/.test(count)) { input.focus(); return; }
       a.count = count;
       a.sure = true;        // 다시 보고 친 것이다. 두 번 묻지 않는다
+      a.before = false;
       on();
     };
     input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); fix(); } });
-    const form = h("div", { class: "teach-form", hidden: true }, h("label", { for: "teach-input", class: "teach-q", text: "노란 테두리 안의 숫자는?" }), input,
+    // 전에 저장한 답의 칸은 이번에 찾은 칸에 없을 수 있다(오래된 캡처). 그때는 테두리 없이 칸만 보인다
+    const form = h("div", { class: "teach-form", hidden: true },
+      h("label", { for: "teach-input", class: "teach-q", text: c.box ? "노란 테두리 안의 숫자는?" : "칸 왼쪽 위의 숫자는?" }), input,
       h("div", { class: "toolbar" }, button(v, "다음 (Enter)", fix, "btn btn-primary")));
     const choice = h("div", { class: "toolbar" },
       button(v, `${josa(d.answer)} 맞아요`, () => { a.sure = true; on(); }, "btn btn-primary"),
       button(v, "고칠게요", () => { form.hidden = false; choice.hidden = true; input.focus(); input.select && input.select(); }));
+    const said = `${d.answer}${"013678".includes(d.answer.slice(-1)) ? "이라고" : "라고"}`;
+    // read가 없으면 무슨 숫자인지는 몰라도 자릿수가 다르게 보인 것이다. seen: 보이는 숫자의 수(0이면 더 많은데 몇인지 모름)
+    const looks = d.read ? `${d.read}처럼 보입니다` : d.seen ? `숫자가 ${d.seen}개로 보입니다` : "숫자가 더 많아 보입니다";
     return [h("p", { class: "teach-count", text: "한 번만 더 봐 주세요" }),
       h("div", { class: "teach-ask" }, picture(v, c, 6), h("div", { class: "teach-form" },
-        h("p", { class: "teach-q", text: `${d.answer}${"013678".includes(d.answer.slice(-1)) ? "이라고" : "라고"} 치셨는데 ${d.read}처럼 보입니다. 맞게 치셨나요?` }), choice, form))];
+        // 자리가 모자라면 문장 사이에서만 줄을 바꾼다(style.css .teach-q span)
+        h("p", { class: "teach-q" }, h("span", { text: a.before ? `전에 ${said} 알려 주셨는데 ${looks}.` : `${said} 치셨는데 ${looks}.` }),
+          " ", h("span", { text: a.before ? "맞게 알려 주셨나요?" : "맞게 치셨나요?" })), choice, form))];
   }
   const josa = (n) => `${n}${"013678".includes(String(n).slice(-1)) ? "이" : "가"}`;
 
@@ -315,11 +336,14 @@
     const work = h("p", { class: "teach-lead", role: "status", "aria-live": "polite", text: "숫자를 익혔습니다. 캡처를 계산하는 중입니다…" });
     const see = h("a", { class: "btn btn-primary", href: "#/", text: "결과 보기", hidden: true });
     follow(v, work, see);
-    const more = plan(v.res).next;
+    const more = r.missing.length > 0 && plan(v.res).next;
+    const why = r.dropped.length || r.unusable.length ? "아직 익히지 못했습니다" : "캡처에서 아직 찾지 못했습니다";
+    const holds = `${and(r.missing)}${r.missing.length > 1 ? " 가운데 하나라도" : josa(r.missing[0] || "").slice(1)} 든 칸은 그때까지 '모름'으로 둡니다.`;
     return [work,
-      r.missing.length ? h("p", { text: `${topic(r.missing)} ${r.dropped.length ? "아직 익히지 못했습니다" : "캡처에 아직 나오지 않았습니다"}. ${and(r.missing)}${r.missing.length > 1 ? " 가운데 하나라도" : josa(r.missing[0]).slice(1)} 든 칸은 그때까지 '모름'으로 둡니다. 나중에 나오면 요약 화면에서 알려 드립니다.` })
+      r.missing.length ? h("p", { text: `${topic(r.missing)} ${why}. ${more ? `아직 묻지 않은 칸이 캡처에 있습니다. 그런 칸을 더 알려 주시면 익힙니다. ${holds}`
+        : `${holds} 나중에 나오면 요약 화면에서 알려 드립니다.`}` })
         : h("p", { text: "0부터 9까지 다 익혔습니다. 다음 캡처부터는 알아서 읽습니다." }),
-      h("div", { class: "toolbar" }, see, r.missing.length && more ? button(v, "숫자 더 알려 주기", () => ask1(v)) : null)];
+      h("div", { class: "toolbar" }, see, more ? button(v, "숫자 더 알려 주기", () => ask1(v)) : null)];
   }
 
   async function follow(v, line, see) {
@@ -388,7 +412,7 @@
     if (r) parts.push(madeBlock(v, r));
     if (res.source === "data") {
       const msg = h("p", { class: "small", role: "status" });
-      parts.push(h("div", { class: "toolbar" }, button(v, "익힌 숫자 지우기", async () => {
+      parts.push(h("div", { class: "toolbar" }, window.TrackerEdit.mark(button(v, "익힌 숫자 지우기", async () => {
         if (!window.confirm("이 PC에서 익힌 숫자를 지울까요? 지운 뒤에 찍는 캡처는 숫자를 다시 알려 줄 때까지 계산을 미룹니다.")) return;
         try {
           const out = await v.editing.marksDelete(res.cell);
@@ -399,7 +423,7 @@
         } catch (err) {
           msg.textContent = err.message;
         }
-      }, "btn btn-danger btn-small"), msg));
+      }, "btn btn-danger btn-small")), msg));
     }
     v.more.replaceChildren(v.more.firstChild, ...parts);
   }
@@ -454,6 +478,7 @@
     return status.cells.filter((c) => !c.source && c.captures).map((c) => {
       const msg = h("p", { class: "small", role: "status" });
       const btn = h("button", { type: "button", class: "btn btn-small", text: c.without ? "다시 미루기" : "모양 없이 분석" });
+      if (window.TrackerEdit) window.TrackerEdit.mark(btn);
       btn.addEventListener("click", async () => {
         const on = !c.without;
         if (on && !window.confirm(`칸 ${c.cell}px의 캡처를 숫자를 읽지 않고 분석할까요?\n\n${WITHOUT_VALUE}\n\n${WITHOUT_WHAT}\n\n${WITHOUT_WHEN}`)) return;

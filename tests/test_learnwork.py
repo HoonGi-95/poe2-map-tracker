@@ -110,7 +110,7 @@ class Waiting(Base):
         w.capture(CELLS)
         with mock.patch("tracker.actions.now_text", lambda: "2026-12-09 22:10:00"):
             self.assertEqual(self.ask()["captures"], 1)
-            self.assertIn("crisp", w.store.db.execute("SELECT judged FROM captures").fetchone()[0].split(","))
+            self.assertIn("exact", w.store.db.execute("SELECT judged FROM captures").fetchone()[0].split(","))
             w.store.db.execute("UPDATE rewards SET count=NULL WHERE col=0")
             w.store.db.execute("UPDATE rewards SET source='user' WHERE row=1")
             w.store.db.commit()
@@ -120,7 +120,7 @@ class Waiting(Base):
             self.assertEqual(self.ask()["again"], 1)
             self.assertEqual(self.ask()["again"], 0)
         self.assertEqual(self.counts(w), {(0, 0): 28, (0, 1): 34, (1, 0): None})
-        self.assertEqual(w.store.db.execute("SELECT judged FROM captures").fetchone()[0], "crisp,waystone")
+        self.assertEqual(w.store.db.execute("SELECT judged FROM captures").fetchone()[0], "doubt,exact,waystone")
 
     def test_nothing_is_done_inside_a_map(self):
         w = self.world()

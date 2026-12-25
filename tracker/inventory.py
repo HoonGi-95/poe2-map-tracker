@@ -8,10 +8,10 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import large, marks_files, multicell, paths, vision
+from . import large, marks_files, multicell, paths, remember, vet, vision
 from .marks import MarkReader, pick_item
 
-READ = "crisp"      # captures.judged에 남긴다: 또렷한 글자를 가려 읽는 방법으로 읽었다. 없는 캡처의 모름 칸은 한 번 다시 읽는다(analysis.reread)
+READ = "exact"      # captures.judged에 남긴다: 또렷한 글자를 픽셀 그대로 겹쳐 읽는 방법(marks._Line.placed_exact)까지 써서 읽었다. 없는 캡처의 모름 칸은 한 번 다시 읽는다(analysis.reread)
 
 
 @dataclass
@@ -27,6 +27,7 @@ class Cell:
                                         # 여러 칸짜리면 "rows", "cols"도 있고 (row, col)은 첫 칸이다
     rows: int = 1               # 여러 칸짜리 시세 아이템(multicell)이 차지한 크기. (row, col)은 첫 칸이다
     cols: int = 1
+    remembered: Optional[int] = None    # 사용자가 전에 답한 그림(remember.py)이라 그 답을 쓴 칸이면 answers.id
 
     @property
     def needs_mark(self):
@@ -49,18 +50,21 @@ class Recognizer:
     large: Optional[dict] = None    # config의 large_items. None이면 여러 칸짜리를 찾지 않는다
     multi: Optional[multicell.MultiMatcher] = None      # 여러 칸짜리 시세 아이콘. None이면 덩어리를 모두 장비로 본다
     count_layout: object = None     # 기준 모양에 없는 숫자가 있을 때만: 개수 자리의 배치(marks_learn.LineLayout)
+    vet: Optional[dict] = None      # 대조 결과를 따지는 기준(vet.params). None이면 따지지 않는다
+    memory: Optional[remember.Memory] = None    # 사용자가 답한 그림들. None이면 쓰지 않는다
 
     @property
     def judged(self):
         """이 도구로 읽으면 가려 보는 뺄 종류들과 글자를 읽은 방법(captures.judged)."""
         return ({v["kind"] for v in self.excluded.values()} | (large.judged(self.large) if self.large is not None else set())
                 | ({multicell.KIND} if self.multi is not None and self.large is not None else set())
+                | ({vet.KIND, vet.DOUBT} if self.vet is not None else set())
                 | ({READ} if isinstance(self.reader, MarkReader) else set()))
 
     def read(self, rows, grid, named=()):
         """named: 사용자가 아이템을 정한 칸들 {(행, 열)}. 이 칸이 든 여러 칸짜리는 만들지 않는다."""
         return read_inventory(rows, grid, self.matcher, self.reader, self.names, self.rules, self.empty_below,
-                              self.excluded, self.large, named, self.multi)
+                              self.excluded, self.large, named, self.multi, self.vet, self.memory)
 
 
 # 글자 기준 모양 파일(assets/marks-53px.json)은 게임 화면에서 뽑은 것이라 실행 파일에 넣지 않는다(docs/decisions.md
@@ -138,7 +142,8 @@ def load_recognizer(cfg, root, grid, log=print):
     if not reader.supported:
         log(reader.unsupported_message(grid.cell))
     return Recognizer(matcher, reader, data.names_by_icon(), cfg["item_marks"],
-                      cfg["match"]["empty_below"], excluded, large=large_items(cfg), multi=load_multi(cfg, data), count_layout=layout)
+                      cfg["match"]["empty_below"], excluded, large=large_items(cfg), multi=load_multi(cfg, data), count_layout=layout,
+                      vet=vet.params(cfg))
 
 
 def large_items(cfg):
@@ -170,6 +175,8 @@ def to_records(cells, names_by_icon, excluded=None):
                "name": item["ko"] if item else None, "guess": None}
         if c.rows * c.cols > 1:
             rec.update(rows=c.rows, cols=c.cols)
+        if c.remembered:
+            rec["remembered"] = c.remembered
         if item is None:
             key = c.match.key or c.match.best
             group = names_by_icon.get(key, []) if key else []
@@ -182,32 +189,53 @@ def to_records(cells, names_by_icon, excluded=None):
 
 
 def read_inventory(rows, grid, matcher, reader, names_by_icon, rules, empty_below=60.0,
-                   excluded=None, large_params=None, named=(), multi=None):
+                   excluded=None, large_params=None, named=(), multi=None, vet_params=None, memory=None):
     """rows: 스크린샷, grid: 읽을 영역, matcher: 아이콘 대조, reader: 글자 읽기(MarkReader),
     names_by_icon: {아이콘 키: [아이템]}, rules: config의 item_marks,
     excluded: {아이콘 키: 뺄 아이템}(matcher의 excluded와 같은 키).
     large_params: 설정 large_items. 주면 여러 칸짜리 아이템(large.find)의 칸들을 Cell 하나로 묶는다.
     named: 사용자가 아이템을 정한 칸들(large.find의 named).
-    multi: 여러 칸짜리 시세 아이콘(MultiMatcher). 덩어리가 그 아이템이면 빼지 않고 보상 한 줄로 둔다."""
-    cells = []
+    multi: 여러 칸짜리 시세 아이콘(MultiMatcher). 덩어리가 그 아이템이면 빼지 않고 보상 한 줄로 둔다.
+    vet_params: 대조 결과를 따지는 기준(vet). 붉은 바탕의 모르는 칸은 뺀 것으로 둔다.
+    memory: 사용자가 답한 그림들(remember.Memory). 아이콘을 모르는 칸에만 쓴다."""
+    cells, dropped = [], {}
     for row, col, match in vision.scan(rows, grid, matcher, empty_below):
         if excluded and match.key in excluded:      # 경로석·서판·주얼: 개수와 표시는 읽지 않는다
             cells.append(Cell(row, col, match, None, None, [], None, excluded[match.key]))
             continue
+        match = vet.look(rows, grid, row, col, match, matcher, reader, vet_params)
         x0, y0 = grid.origin(col, row)
         candidates = names_by_icon.get(match.key, []) if match.key else []
         count = reader.count(rows, x0, y0)
         mark = reader.mark(rows, x0, y0) if len(candidates) > 1 else None
         item = pick_item(candidates, mark, rules, reader.mark_letters) if candidates else None
-        cells.append(Cell(row, col, match, count, mark, candidates, item))
+        told = memory.find(rows, x0, y0, grid.cell, match, matcher) if memory is not None and match.key is None else None
+        if told and told["kind"] == remember.OUT:
+            dropped[row, col] = told["id"]
+        elif told:      # 그림이 같은 아이템이 여럿이면 등급 표시로 고른다. 못 읽으면 모름으로 둔다
+            candidates = names_by_icon.get(memory.icons.get((told["category"], told["item_id"])), [])
+            mark = reader.mark(rows, x0, y0) if len(candidates) > 1 else None
+            item = (pick_item(candidates, mark, rules, reader.mark_letters) if len(candidates) > 1
+                    else {"id": told["item_id"], "category": told["category"], "ko": told["name"]})
+        cells.append(Cell(row, col, match, count, mark, candidates, item, remembered=told["id"] if told and item else None))
+
+    def without_red(cells):     # 덩어리로 묶이지 않은 붉은 칸. 사용자가 정한 칸은 저장할 때 남는다(store.save_rewards)
+        return [Cell(c.row, c.col, c.match, None, None, [], None, {"kind": vet.KIND, "ko": "붉은 바탕 장비"})
+                if not c.excluded and not c.item and vet.unusable(rows, grid, c.row, c.col, c.match, c.count, names_by_icon, vet_params) else c for c in cells]
+
+    def without_told(cells):    # 덩어리도 붉은 바탕도 아닌 칸 가운데 사용자가 '보상 아님'으로 답한 그림
+        return [Cell(c.row, c.col, c.match, None, None, [], None, {"kind": remember.KIND, "ko": "전에 '보상 아님'으로 답한 그림"},
+                     remembered=dropped[c.row, c.col]) if (c.row, c.col) in dropped and not c.excluded else c for c in cells]
+
     if large_params is None:
-        return cells
-    known = {(c.row, c.col) for c in cells if c.match.key}      # 뺄 아이콘(경로석 등)으로 알아본 칸도 든다
+        return without_told(without_red(cells))
+    known = {(c.row, c.col) for c in cells if c.match.key or c.item}      # 뺄 아이콘(경로석 등)으로 알아본 칸도 든다
     boxes, items = multicell.pick(rows, grid, large.find(rows, grid, large_params, known, named), multi,
-                                  [(c.row, c.col) for c in cells if not c.match.key], known, named)
+                                  [(c.row, c.col) for c in cells if not c.match.key and not c.item], known, named)
     inside = {at for b in (*boxes, *(b for b, _ in items)) for at in large.cells_of(b)}
     found = [Cell(b.row, b.col, match, multicell.count_of(rows, grid, b, large_params.get("count")), None, names_by_icon[match.key],
                   names_by_icon[match.key][0], rows=b.rows, cols=b.cols) for b, match in items]
-    return sorted([c for c in cells if (c.row, c.col) not in inside] + found + [        Cell(b.row, b.col, vision.Match(None, None, 999.0, 0.0), None, None, [], None,
+    return sorted(without_told(without_red([c for c in cells if (c.row, c.col) not in inside])) + found + [
+        Cell(b.row, b.col, vision.Match(None, None, 999.0, 0.0), None, None, [], None,
              {"kind": large.KIND, "ko": f"장비({b.cols}x{b.rows}칸)", "rows": b.rows, "cols": b.cols}) for b in boxes],
         key=lambda c: (c.row, c.col))

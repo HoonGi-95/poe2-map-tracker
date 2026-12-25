@@ -192,7 +192,7 @@ class Site(Base):
 
     def test_files_and_page(self):
         index = self.write()
-        self.assertEqual(sorted(os.listdir(self.out)), ["api.js", "app.js", "batch-1.js", "batch-2.js", "data.js", "deaths-view.js", "deaths.js",
+        self.assertEqual(sorted(os.listdir(self.out)), ["answers-view.js", "api.js", "app.js", "batch-1.js", "batch-2.js", "data.js", "deaths-view.js", "deaths.js",
                                                         "glyphs-view.js", "icon.png", "index.html", "options-view.js",
                                                         "options.css", "options.js", "regex-view.js",
                                                         "style.css", "unknown-view.js", "unknown.js"])

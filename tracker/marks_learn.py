@@ -43,6 +43,7 @@ LOOK = 7                # 53px에서 줄 끝에서 이만큼 안에 글자 같�
 ANCHOR_SLACK = 2        # 53px에서 기준 쪽 시작 자리의 여유(px)
 GLYPH_HEIGHT = (0.75, 1.2)  # 견본 하나의 획 높이: 글자 높이(배치 기준값)의 이 범위 밖이면 쓰지 않는다
 GLYPH_WIDTH_MAX = 1.0       # 견본 하나의 획 너비: 글자 높이의 이 배보다 넓으면 쓰지 않는다(둘이 붙었거나 아이콘)
+GLYPH_WIDTH_MIN = 0.45      # 숫자 둘이 닿은 조각의 너비는 적어도 글자 높이의 이 배 곱하기 둘(높이 11에서 가장 좁은 11이 닿아도 10px, 그 밖은 15px쯤)
 MIN_INK = 0.12              # 견본 하나의 획 픽셀 수: 글자 높이 제곱의 이 배보다 적으면 조각이다(53px 원본은 0.15~0.31)
 TWIN = 0.88                 # 서로 다른 두 글자의 기준 모양이 이만큼 겹치면 답이 틀렸을 수 있다(53px 원본의 최대는 3·8의 0.74)
 OUTLIER = 0.6               # 견본이 셋 이상일 때, 다른 견본들과 획이 이 비율보다 덜 겹치는 견본은 뺀다
@@ -54,6 +55,8 @@ ROMAN = "IVX"
 SLANT = 0.2             # 줄마다 이만큼(px) 넘게 옆으로 가며
 SLANT_THICK = 0.17      # 곧은 선에서 글자 높이의 이 배 안에만 픽셀이 있으면 비스듬한 막대다. 숫자에는 없다(7은 윗변이 벗어난다)
 BLACK = 20              # 가장 밝은 채널이 이 이하면 글자 둘레의 검은색. 아이템 칸의 바탕색(파란 29, 붉은 43)은 아니다
+METHOD = 2                 # 기준 모양을 만드는 방법. 올리면 전에 만든 것을 저장된 답으로 한 번 다시 만든다(refresh)
+FROM_CELLS = 2             # 모름 칸에 적은 개수에서 새 숫자를 익히려면 서로 다른 칸 이만큼에서 같은 모양이어야 한다
 LINE_SLACK = 2          # 53px에서 숫자 줄의 위·아래 끝이 다른 숫자들과 이만큼 넘게 다르면 숫자 자리가 아니다
 SURE_UNITS = 6          # 다른 칸에도 있는 모양이 이만큼은 있어야 그것을 본보기로 자리와 테두리를 견준다
 
@@ -150,15 +153,18 @@ class Piece:
 
 class AreaBits:
     """영역 하나의 획·테두리 픽셀(marks._Area와 같은 판정). 글자가 또렷한 화면이면 또렷한 픽셀만 본다.
-    shade: 견본에 남길 테두리. 읽을 때와 같은 너그러운 기준이다(또렷한 것만 남기면 닮은 숫자끼리의 차이가 준다)."""
+    shade: 견본에 남길 테두리. 읽을 때와 같은 너그러운 기준이다(또렷한 것만 남기면 닮은 숫자끼리의 차이가 준다).
+    black: 그 가운데 아주 검은 것(또렷한 화면일 때만, 아니면 빈 집합). 그대로 겹쳐 보는 모양(exact)이 쓴다."""
 
     def __init__(self, rows, x0, y0, w, h, height):
         loose = marks._Area(rows, x0, y0, w, h)
-        a = marks.crisp_area(rows, x0, y0, w, h, height) or loose
+        sharp = marks.crisp_area(rows, x0, y0, w, h, height)
+        a = sharp or loose
         self.w, self.h = w, h
         self.ink = {(x, y) for y in range(h) for x in range(w) if a.ink[y] >> x & 1}
         self.dark = {(x, y) for y in range(h) for x in range(w) if a.dark[y] >> x & 1}
         self.shade = {(x, y) for y in range(h) for x in range(w) if loose.dark[y] >> x & 1}
+        self.black = self.dark if sharp else set()
 
 
 def pieces(bits, layout):
@@ -338,7 +344,7 @@ def split(found, n, layout, text=None, widths=None):
 
 
 def sample(found, piece):
-    """잘라 낸 글자 하나의 견본: 획 상자 + 테두리 1픽셀 칸의 행들. 1 획, 2 테두리, 0 그 밖.
+    """잘라 낸 글자 하나의 견본: 획 상자 + 테두리 1픽셀 칸의 행들. 1 획, 2 테두리, 3 아주 검은 테두리(또렷한 화면에서만), 0 그 밖.
     (견본, 칸 기준 상자 왼쪽 위 x, y)"""
     bits = found.bits
     x0, y0 = piece.x0 - 1, piece.y0 - 1
@@ -351,7 +357,7 @@ def sample(found, piece):
             if (x, y) in piece.pixels:
                 row.append(1)
             elif (x, y) in bits.shade and (x, y) in near:
-                row.append(2)
+                row.append(3 if (x, y) in bits.black else 2)
             else:
                 row.append(0)
         grid.append(row)
@@ -386,10 +392,8 @@ def _align(ref, s):
     return dx, dy, both / max(1, _ink_count(ref) + _ink_count(s) - both)
 
 
-def merge(samples):
-    """같은 글자의 견본들을 기준 모양 하나로. samples: [(견본, 끊어 나눈 것인지)].
-    (행 문자열 목록, 쓴 견본 수, 견본끼리 어긋나는지). 끊지 않은 견본이 있으면 그것만 쓴다.
-    어긋남: 견본 둘이 서로 많이 다르거나(어느 쪽이 맞는지 모른다), 셋 이상 중 기준 견본과 맞는 것이 반이 안 된다."""
+def _together(samples):
+    """같은 글자의 견본들을 한 자리에 맞춘다. ([(견본, dx, dy)], 상자 너비, 높이, 견본끼리 어긋나는지). merge의 설명을 따른다."""
     whole = [s for s, was_split in samples if not was_split]
     pool = whole or [s for s, _ in samples]
     sizes = Counter((len(s[0]), len(s)) for s in pool)
@@ -407,6 +411,24 @@ def merge(samples):
                 continue        # 다른 견본과 많이 다르다(아이콘이 붙었거나 답이 틀렸을 수 있다)
         used.append((s, dx, dy))
     conflict = (len(near) == 2 and apart > 0) or (len(near) >= 3 and len(used) * 2 <= len(near))
+    return used, w, h, conflict
+
+
+def exact(samples):
+    """그대로 겹쳐 볼 모양(marks._Line.exact): 모든 견본에서 획인 픽셀만 '#', 모든 견본에서 아주 검은 픽셀만 '.', 그 밖은 ' '.
+    게임은 같은 숫자를 늘 같은 픽셀로 그리므로, 견본마다 다른 픽셀은 아이콘이다. 상자는 merge와 같다. 또렷하지 않은 견본뿐이면 None."""
+    used, w, h, _ = _together(samples)
+    votes = [[{s[y - dy][x - dx] if 0 <= y - dy < len(s) and 0 <= x - dx < len(s[0]) else 0 for s, dx, dy in used}
+              for x in range(w)] for y in range(h)]
+    out = ["".join("#" if v == {1} else "." if v == {3} else " " for v in row) for row in votes]
+    return out if any("." in row for row in out) else None
+
+
+def merge(samples):
+    """같은 글자의 견본들을 기준 모양 하나로. samples: [(견본, 끊어 나눈 것인지)].
+    (행 문자열 목록, 쓴 견본 수, 견본끼리 어긋나는지). 끊지 않은 견본이 있으면 그것만 쓴다.
+    어긋남: 견본 둘이 서로 많이 다르거나(어느 쪽이 맞는지 모른다), 셋 이상 중 기준 견본과 맞는 것이 반이 안 된다."""
+    used, w, h, conflict = _together(samples)
     n = len(used)
     need = max(1, math.ceil(n * AGREE - 1e-9))
     need_dark = max(1, math.ceil(n * AGREE_DARK - 1e-9))
@@ -419,7 +441,7 @@ def merge(samples):
                 if 0 <= rx < w and 0 <= ry < h:
                     if v == 1:
                         ink[ry][rx] += 1
-                    elif v == 2:
+                    elif v:
                         dark[ry][rx] += 1
     out = []
     for y in range(h):
@@ -543,7 +565,7 @@ def build(cell, cuts, layout_map, made_at, answers=(), drop=()):
             "area는 칸 왼쪽 위에서 잰 글자가 놓일 수 있는 영역 [x0, y0, x1, y1](칸 크기 cell 기준)이다.",
         ],
         "cell": cell,
-        "made": {"at": made_at, "answers": list(answers), "samples": {}},
+        "made": {"at": made_at, "method": METHOD, "answers": list(answers), "samples": {}},
     }
     for name in ("count", "mark"):
         lay = layout_map[name]
@@ -557,10 +579,13 @@ def build(cell, cuts, layout_map, made_at, answers=(), drop=()):
                     anchors.append(x)
                 if lay.anchor == "right" and i == len(cut.samples) - 1:
                     anchors.append(x + len(grid[0]))
-        glyphs, counts = {}, {}
+        glyphs, counts, sharp = {}, {}, {}
         for ch in lay.letters:
             if ch in by_char and ch not in drop:
                 glyphs[ch], counts[ch], conflict = merge(by_char[ch])
+                same = exact(by_char[ch]) if name == "count" else None
+                if same:
+                    sharp[ch] = same
                 if conflict:
                     problems.append({"line": name, "letters": ch, "why": "conflict"})
         shapes = {ch: _template_shape(rows) for ch, rows in glyphs.items()}
@@ -580,6 +605,8 @@ def build(cell, cuts, layout_map, made_at, answers=(), drop=()):
             a, b = min(a, min(anchors) - 2), max(b, max(anchors) + 2)
         profile[name] = {"area": [x0, y0, x1, y1], "anchor": lay.anchor, "anchor_at": [a, b],
                          "max_glyphs": lay.max_glyphs, "glyphs": glyphs}
+        if name == "count":
+            profile[name]["exact"] = sharp
         profile["made"]["samples"][name] = counts
     return profile, problems
 
@@ -792,6 +819,20 @@ def _open(db, image_dir, cell, ids):
     return out
 
 
+def seen_digits(rows, cx, cy, layout, text):
+    """답 text와 자릿수가 분명히 다른 칸에서 보이는 숫자의 수. 답보다 많은데 닿아 있어 몇인지 모르면 0. 자릿수가 맞거나 분명하지
+    않으면 None. 모양을 하나도 몰라도 알 수 있다. 숫자끼리 닿으면 조각이 답보다 적은 것이 정상이다(200이 한 조각). 그래서 적을 때는
+    어느 조각도 숫자 둘이 들어갈 만큼 넓지 않을 때만 센다. 잰 것은 docs/recognition.md "자릿수가 다른 답"."""
+    found = find_line(rows, cx, cy, layout)
+    if found is None or not found.clear or not digit_like(found, layout):
+        return None
+    n, spare = len(found.units), len(text) - len(found.units) + 1      # spare: 조각 하나에 많아야 몇 글자가 들었는지
+    alone = all(u.width < 2 * GLYPH_WIDTH_MIN * layout.ink_height for u in found.units)
+    if spare > 0 and any(u.width > spare * GLYPH_WIDTH_MAX * layout.ink_height for u in found.units):
+        return 0
+    return n if n > len(text) or n < len(text) and alone else None
+
+
 def suspects(cuts):
     """잘못 친 것 같은 칸: 그 칸의 글자가 다른 칸들의 같은 글자보다 다른 글자와 더 닮았다. {답 번호: 닮은 쪽으로 읽은 글}."""
     seen = []
@@ -817,8 +858,8 @@ def make(db, image_dir, cfg, cell, answers, made_at, old=None, check_others=True
     """답으로 기준 모양을 만들고 확인한다. 저장은 하지 않는다(부르는 쪽이 ok일 때 save).
     돌려주는 것(docs/web-api.md "숫자 알려 주기"): {ok, cell, profile, samples, missing, doubts, dropped, unusable, answered,
     others, seconds}.
-    doubts: 잘못 친 것 같아 되물을 칸 [{capture_id, row, col, answer, read}]. 있으면 ok가 False다. 사용자가 맞다고 한 칸
-    (답의 sure)은 다시 묻지 않는다.
+    doubts: 잘못 친 것 같아 되물을 칸 [{capture_id, row, col, answer, read, seen}]. 있으면 ok가 False다. 사용자가 맞다고 한 칸
+    (답의 sure)은 다시 묻지 않는다. read가 None이면 무엇인지는 모르지만 답과 자릿수가 다르게 보인다(seen: seen_digits).
     0~9가 다 없어도 ok다. 모양이 서로 어긋나거나, 답한 칸을 틀리게 읽게 하는 숫자는 빼고(dropped) 만든다. 남은 숫자가 하나도
     없으면 ok가 False다. 숫자가 빠졌거나 확인이 덜 됐으면(careful) MarkReader가 더 의심하며 읽는다.
     old: 전에 만든 기준 모양. 이번 답에 없는 숫자는 거기서 이어받는다."""
@@ -836,6 +877,10 @@ def make(db, image_dir, cfg, cell, answers, made_at, old=None, check_others=True
     kept = {ch: rows for ch, rows in ((old or {}).get("count", {}).get("glyphs") or {}).items() if ch in DIGITS}
     cuts, bad = cut_all(items, lay, {ch: _template_shape(rows)[0] for ch, rows in kept.items()})
     unusable += [{**answers[i], "why": why} for i, _, why in bad]
+    lengths = {i: n for i, rows, x, y, _, text in items if (n := seen_digits(rows, x, y, lay["count"], text)) is not None}
+    # 자릿수가 다른 답은 어느 조각이 어느 숫자인지 알 수 없다. 맞다고 했어도 가르치는 데도, 다른 답을 따지는 데도 쓰지 않는다
+    cuts["count"] = [c for c in cuts["count"] if c.key not in lengths]
+    unusable += [{**answers[i], "why": "보이는 숫자의 수가 답과 다릅니다"} for i in lengths if i not in {b[0] for b in bad}]
 
     def attempt(drop, some=None, strict=False):
         """drop을 뺀 숫자로 만든 (기준 모양, 문제, 읽는 도구). some: 이 답들만으로."""
@@ -843,19 +888,27 @@ def make(db, image_dir, cfg, cell, answers, made_at, old=None, check_others=True
         profile, problems = build(cell, only, lay, made_at, saved, drop)
         if some is None:
             glyphs = profile["count"]["glyphs"]
-            glyphs.update({ch: rows for ch, rows in kept.items() if ch not in glyphs and ch not in drop})
+            sharp = (old or {}).get("count", {}).get("exact") or {}
+            for ch, rows in kept.items():
+                if ch not in glyphs and ch not in drop:
+                    glyphs[ch] = rows
+                    if ch in sharp:
+                        profile["count"]["exact"][ch] = sharp[ch]
         if strict:
             profile["careful"] = True
         return profile, problems, marks.MarkReader(profile, cell, marks.crisp_height(cfg, cell))
 
-    saved = [{k: a[k] for k in ("capture_id", "row", "col", "count")} for a in answers]
+    # sure도 남긴다: 되물어 확인한 칸은 다음에 다시 열어도 묻지 않는다
+    saved = [{**{k: a[k] for k in ("capture_id", "row", "col", "count")}, **({"sure": True} if a.get("sure") else {})} for a in answers]
     wrong_way = suspects(cuts["count"])
     profile, problems, reader = attempt(())
     doubts = {i: text for i, text in wrong_way.items()}
     for c in check(reader, answers, opened)["cells"]:
         if c["result"] == "wrong":
             doubts.setdefault(c["at"], c["read"])
-    asked = [{**{k: answers[i][k] for k in ("capture_id", "row", "col")}, "answer": answers[i]["count"], "read": text}
+    for i in lengths:
+        doubts.setdefault(i, None)
+    asked = [{**{k: answers[i][k] for k in ("capture_id", "row", "col")}, "answer": answers[i]["count"], "read": text, "seen": lengths.get(i)}
              for i, text in sorted(doubts.items()) if not answers[i]["sure"]]
     # 맞다고 한 칸이 다른 숫자와 닮았으면 그 두 숫자는 이번에는 믿지 않는다
     drop = {ch for i, text in wrong_way.items() for pair in zip(answers[i]["count"], text) if pair[0] != pair[1] for ch in pair}
@@ -863,11 +916,11 @@ def make(db, image_dir, cfg, cell, answers, made_at, old=None, check_others=True
     careful = False
     while True:
         profile, problems, reader = attempt(drop, strict=careful)
-        answered = check(reader, answers, opened)
+        answered = check(reader, answers, opened, lengths)
         wrong = [c for c in answered["cells"] if c["result"] == "wrong"]
         halves = not wrong
         if halves:
-            crossed = cross_check(answers, opened, lambda some: attempt(drop, some, careful)[2])
+            crossed = cross_check(answers, opened, lambda some: attempt(drop, some, careful)[2], lengths)
             wrong = crossed["cells"]
             # 실제 화면으로 확인한 크기가 아니면, 답한 칸의 양쪽 절반이 저마다 0~9를 다 갖춰 서로를 맞게 읽었을 때만 그대로 믿는다
             if not wrong and not careful and not crossed["complete"] and is_strict(cfg, cell):
@@ -896,16 +949,16 @@ def is_strict(cfg, cell):
     return not marks.checked(cfg["marks_learn"].get("checked_cells"), cell)
 
 
-def cross_check(answers, opened, reader_of):
+def cross_check(answers, opened, reader_of, skip=()):
     """답한 칸을 둘로 나눠, 한쪽만으로 만든 모양으로 다른 쪽을 읽는다(양쪽 다). 답한 칸을 그 칸으로 만든 모양으로
-    읽는 것만으로는 그 칸에만 맞춘 모양을 거르지 못한다. reader_of(답 번호들) -> 그 답만으로 만든 MarkReader.
+    읽는 것만으로는 그 칸에만 맞춘 모양을 거르지 못한다. reader_of(답 번호들) -> 그 답만으로 만든 MarkReader. skip: 보지 않을 답 번호들.
     {"cells": [틀리게 읽은 칸], "complete": 양쪽 다 0~9가 있었는지}"""
     wrong, complete = [], True
     for part in (0, 1):
         keep = {i for i in range(len(answers)) if i % 2 == part}
         reader = reader_of(keep)
         complete = complete and reader.counts_complete
-        wrong += [c for c in check(reader, answers, opened, keep)["cells"] if c["result"] == "wrong"]
+        wrong += [c for c in check(reader, answers, opened, keep | set(skip))["cells"] if c["result"] == "wrong"]
     return {"cells": wrong, "complete": complete}
 
 
@@ -964,6 +1017,110 @@ def read_others(db, image_dir, cfg, reader, cell, answers, limit=60):
     return out
 
 
+def _typed_counts(db, cell, known):
+    """사용자가 모름 칸 등에 적은 개수 가운데, 익히지 않은 숫자가 하나(되풀이는 된다)이고 나머지는 아는 숫자인 칸들.
+    {숫자: [{capture_id, row, col, count}]}. 편집을 되돌린 줄은 source가 없어 빠진다."""
+    ids = {cid for cid, *_ in recent_captures(db, cell, 10 ** 9)[1]}
+    out = {}
+    for cid, row, col, count in db.execute(
+            "SELECT capture_id, row, col, count FROM rewards WHERE source='edited' AND count > 0 AND row >= 0 AND rows IS NULL"
+            " ORDER BY capture_id, row, col"):
+        new = set(str(count)) - set(known)
+        if cid in ids and len(new) == 1 and COUNT_ANSWER.fullmatch(str(count)):
+            out.setdefault(new.pop(), []).append({"capture_id": cid, "row": row, "col": col, "count": str(count)})
+    return {ch: cells for ch, cells in out.items() if len(cells) >= FROM_CELLS}
+
+
+def _learn_typed(db, image_dir, cfg, cell, profile, made_at):
+    """아직 없는 숫자를 사용자가 적은 개수(_typed_counts)에서 익혀 profile에 더한 것. 더할 것이 없으면 None.
+    적은 값에는 오타가 있을 수 있다. 그래서 서로 다른 칸 둘 이상에서 자리가 분명히 나뉘고, 그 숫자의 모양이 모두 같고, 아는 어느 숫자와도
+    닮지 않았고, 더한 모양으로 그 칸들을 모두 적은 대로 읽을 때만 쓴다. 하나라도 어긋나면 그 숫자는 익히지 않는다."""
+    lay, out = layouts(cfg, cell), None
+    known = {ch: _template_shape(rows) for ch, rows in profile["count"]["glyphs"].items()}
+    for ch, answers in sorted(_typed_counts(db, cell, known).items()):
+        opened = _open(db, image_dir, cell, {a["capture_id"] for a in answers})
+        items = [(i, opened[a["capture_id"]][0], *opened[a["capture_id"]][1].origin(a["col"], a["row"]), "count", a["count"])
+                 for i, a in enumerate(answers) if not isinstance(opened[a["capture_id"]], str)]
+        cuts, bad = cut_all(items, lay, {c: shape[0] for c, shape in known.items() if shape})
+        shapes = [[shape_of(Piece({(x, y) for y, row in enumerate(grid) for x, v in enumerate(row) if v == 1}))
+                   for name, grid, _, _ in cut.samples if name == ch] for cut in cuts["count"]]
+        flat = [s for group in shapes for s in group]
+        if (bad or len(shapes) < FROM_CELLS or any(cut.split for cut in cuts["count"])
+                or any(_shape_iou(flat[0], s) < TWIN for s in flat)
+                or any(_shape_iou(s, k) >= SAME_SHAPE for s in flat for k in known.values() if k)):
+            continue
+        made, problems = build(cell, {"count": cuts["count"], "mark": []}, lay, made_at)
+        if problems:
+            continue
+        trial = json.loads(json.dumps(out or profile))
+        trial["count"]["glyphs"][ch] = made["count"]["glyphs"][ch]
+        if ch in made["count"]["exact"]:
+            trial["count"].setdefault("exact", {})[ch] = made["count"]["exact"][ch]
+        if check(marks.MarkReader(trial, cell, marks.crisp_height(cfg, cell)), answers, opened)["same"] == len(answers):
+            trial["careful"] = True
+            out = trial
+    return out
+
+
+def refresh(db, image_dir, cfg, cell, made_at, log=None):
+    """이 PC에서 만든 기준 모양을 사용자가 아무것도 하지 않아도 새로 고친다. 고쳤으면 True.
+    1. 전 방법(METHOD)으로 만든 것이면 저장된 답으로 한 번 다시 만든다. 잘못 친 것 같은 답은 묻지 않고 빼고 만든다.
+       쓸 수 있는 답이 없거나(캡처를 지움) 전에 있던 숫자가 하나라도 없어지면 쓰지 않는다.
+    2. 아직 없는 숫자는 사용자가 적은 개수에서 익힌다(_learn_typed). 같은 칸들로는 한 번만 해 본다.
+    고치면 만든 때가 바뀌어 그 전에 분석한 캡처의 모름 칸을 다시 읽는다(analysis.reread). 할 일이 없으면 파일만 읽어 본다."""
+    from . import marks_files
+    path = marks_files.data_file(cell)
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = json.load(f)
+        made, had = old["made"], set(old["count"]["glyphs"])
+        # 확인한 답(sure)도 여기서는 확인 안 한 것처럼 본다: 다른 답과 어긋나면 그 답을 빼고 만든다
+        answers = [{**a, "sure": False} for a in clean_answers(made.get("answers") or [])]
+        if old["cell"] != cell:
+            return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    profile = old
+    if made.get("method") != METHOD:
+        left = answers
+        for _ in range(3):
+            if not left:
+                break
+            result = make(db, image_dir, cfg, cell, left, made_at, old, check_others=False)
+            if result["ok"]:
+                if len(result["unusable"]) < len(left) and had <= set(result["profile"]["count"]["glyphs"]):
+                    profile = result["profile"]
+                    profile["made"]["answers"] = made["answers"]     # 뺀 답도 [숫자 알려 주기]에서 다시 볼 수 있게 남긴다
+                break
+            doubts = {(d["capture_id"], d["row"], d["col"]): d["read"] for d in result["doubts"]}
+            if not doubts:
+                break
+            # 자릿수만 달라 보이는 답(read가 없음)은 여기서는 따지지 않는다: 자르지 못하면 make가 쓰지 않는다
+            left = [{**a, "sure": a["sure"] or at in doubts} for a in left if doubts.get(at := (a["capture_id"], a["row"], a["col"])) is None]
+    better = profile is not old
+    typed = [[ch, a["capture_id"], a["row"], a["col"], a["count"]]
+             for ch, cells in sorted(_typed_counts(db, cell, profile["count"]["glyphs"]).items()) for a in cells]
+    if typed and (better or typed != made.get("typed")):
+        learned = _learn_typed(db, image_dir, cfg, cell, profile, made_at)
+        if learned:
+            profile, better = learned, True
+    if not better and made.get("method") == METHOD and (not typed or typed == made.get("typed")):
+        return False
+    profile["made"].update(method=METHOD, typed=typed, at=made_at if better else made.get("at"))
+    try:
+        with open(path, encoding="utf-8") as f:
+            if (json.load(f).get("made") or {}).get("at") != made.get("at"):
+                return False        # 그 사이 사용자가 새로 저장했다
+        save(profile, path)
+    except (OSError, ValueError, AttributeError):
+        return False
+    if better:
+        marks_files.note_more(cell, None)
+        if log:
+            log(f"칸 {cell}px의 숫자 모양을 저장된 답으로 다시 만들었습니다(없는 숫자 {''.join(missing(profile['count']['glyphs'], DIGITS)) or '없음'}).")
+    return better
+
+
 def _cell_number(cell):
     try:
         cell = int(cell)
@@ -1015,8 +1172,20 @@ class Desk:
             out["waiting"] = marks_files.capture_cells(self.db).get(cell, (0, 0))[1]
             old = self._old(cell) or {}
             out["answers"] = (old.get("made") or {}).get("answers") or []
+            out["captures"] = {**out["captures"], **self._answer_captures(cell, out["answers"], out["captures"])}
             out["learned"] = sorted((old.get("count") or {}).get("glyphs") or {})
         return out
+
+    def _answer_captures(self, cell, answers, have):
+        """전에 저장한 답의 캡처 가운데 have에 없는 것(찾는 범위인 최근 scan_captures장보다 오래됐다). 그 답을 되물을 때 그림을
+        보이려는 것이다. 그림은 열지 않는다. 지워진 캡처와 파일이 없는 캡처는 뺀다(make도 그런 답은 되묻지 않는다)."""
+        ids = {a.get("capture_id") for a in answers if str(a.get("capture_id")) not in have}
+        if not ids or not self.capture_view:
+            return {}
+        return {str(cid): self.capture_view({"id": cid, "taken_at": taken, "analyzed_at": None, "unknown": None,
+                                             "image": image, "grid": grid})
+                for cid, image, grid, taken in recent_captures(self.db, cell, 10 ** 9)[1]
+                if cid in ids and image and os.path.isfile(os.path.join(self.image_dir, os.path.basename(image)))}
 
     def make(self, cell, answers, fresh=False):
         """만들고 확인하고, 되물을 칸이 없으면 저장하고 미룬 캡처의 분석을 띄운다. 화면에 줄 결과(기준 모양 글자 그림 포함,

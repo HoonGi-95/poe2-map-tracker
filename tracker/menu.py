@@ -16,6 +16,7 @@ import threading
 import time
 
 CREATE_NO_WINDOW = 0x08000000   # 콘솔 창을 새로 띄우지 않는다(출력은 로그 파일로)
+FROM_WATCH = "POE2_TRACKER_FROM_WATCH"    # watch가 띄운 명령에 붙이는 환경 변수(__main__.watch_has_quit)
 CLI_SUFFIX = "-cli"     # 실행 파일 묶음의 콘솔용 실행 파일: poe2-tracker.exe 옆의 poe2-tracker-cli.exe(docs/distribution.md)
 
 
@@ -90,7 +91,7 @@ class Launcher:
             out = open(log, "w", encoding="utf-8")
             out.write(f"[{self.clock()}] {' '.join(cmd)}\n")
             out.flush()
-            env = dict(os.environ, PYTHONIOENCODING="utf-8")
+            env = dict(os.environ, PYTHONIOENCODING="utf-8", **{FROM_WATCH: "1"})
             process = self.popen(cmd, cwd=self.cwd, stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE if piped else out,
                                  stderr=subprocess.STDOUT, env=env, creationflags=CREATE_NO_WINDOW)

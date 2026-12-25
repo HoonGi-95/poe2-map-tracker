@@ -8,7 +8,7 @@ const fs = require("fs"), vm = require("vm"), path = require("path");
 const { boot } = require("./fake_dom.js");
 
 const [WEB, SITE, BID, OPEN_BID] = [process.argv[2], process.argv[3], Number(process.argv[4]), Number(process.argv[5])];
-const FILES = ["api.js", "edit.js", "options-view.js", "unknown-view.js", "glyphs-view.js", "regex-view.js", "deaths-view.js", "app.js"];
+const FILES = ["api.js", "edit.js", "options-view.js", "unknown-view.js", "glyphs-view.js", "answers-view.js", "regex-view.js", "deaths-view.js", "app.js"];
 const tick = (n) => new Promise((r) => setTimeout(r, n || 0));
 async function settle() { for (let i = 0; i < 15; i++) await tick(); }
 
@@ -181,13 +181,13 @@ async function teachRun(out) {
   const cells = texts.map((s, i) => ({ capture_id: 1, row: 0, col: i, shapes: [...s].map(Number), box: [3, 4, 20, 15] }));
   const status = { setting_cell: 53, missing: [53], waiting: 7, without: [], pending: 0, more: null,
     cells: [{ cell: 53, captures: 7, waiting: 7, source: null, made_at: null, setting: true, without: false }] };
-  const start = async (make, work, asked = cells) => {
+  const start = async (make, work, asked = cells, more = {}) => {
     const posts = [];
     const fetch = async (url, init) => {
       const p = new URL(url).pathname;
       let body = p === "/api/leagues" ? Object.assign({}, site.data.leagues, { marks: status }) : p === "/api/marks" ? status
         : p === "/api/marks/cells" ? { cell: 53, scanned: 1, unreadable: 0, cells: asked, wide: [], answers: [], learned: [], source: null, waiting: 7,
-          captures: Object.fromEntries(asked.map((c) => [c.capture_id, { image_url: "/x.png", width: 400, height: 200, grid: { x: 0, y: 0, pitch: 53, cols: 6, rows: 1 } }])) }
+          captures: Object.fromEntries(asked.map((c) => [c.capture_id, { image_url: "/x.png", width: 400, height: 200, grid: { x: 0, y: 0, pitch: 53, cols: 6, rows: 1 } }])), ...more }
           : p === "/api/marks/work" ? work : p === "/api/batches" ? site.data.batches[site.data.leagues.current] : {};
       if (p === "/api/marks/make") { posts.push(JSON.parse(init.body)); body = make(posts.length); }
       return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) };
@@ -229,6 +229,78 @@ async function teachRun(out) {
   await m.press("여기까지만 하고 계산하기");
   t.early = m.posts[0].answers;
   t.inMap = m.stage();
+
+  // 전에 저장한 답을 되묻는다: 캡처 5는 이번에 찾은 칸에 없고(테두리 없음), 캡처 1의 칸은 있다. 마지막은 이번에 친 칸
+  const grid = { x: 0, y: 0, pitch: 53, cols: 6, rows: 1 };
+  const old = await start((n) => (n === 1 ? Object.assign({}, saved, { ok: false, saved: false, doubts: [
+    { capture_id: 5, row: 0, col: 3, answer: "41", read: "411" }, { capture_id: 1, row: 0, col: 3, answer: "89", read: "88" },
+    { capture_id: 1, row: 0, col: 1, answer: "1023", read: "1028" }] }) : saved), { state: "done", captures: 0, again: 0 }, cells, {
+    learned: ["1", "4", "8", "9"], source: "data",
+    answers: [{ capture_id: 5, row: 0, col: 3, count: "41" }, { capture_id: 1, row: 0, col: 3, count: "89" }, { capture_id: 5, row: 0, col: 4, count: "12", sure: true }],
+    captures: { 1: { image_url: "/x.png", width: 400, height: 200, grid }, 5: { image_url: "/old.png", width: 400, height: 200, grid } } });
+  await old.press("시작하기");
+  await type(old, shown(old.win));
+  await old.press("여기까지만 하고 계산하기");
+  t.old = [];
+  for (let i = 0; i < 3; i += 1) {
+    const img = one(old.win, ".teach .glyph-crop img");
+    await old.press("고칠게요");
+    t.old.push({ q: all(old.win, ".teach .teach-q").map(text), src: img && img.getAttribute("src"), frame: !!one(old.win, ".teach .teach-frame") });
+    await type(old, ["411", "89", "1023"][i]);
+  }
+  t.oldPosts = old.posts;
+
+  // 자릿수가 달라 되묻는다(읽은 값 없음)
+  const odd = (seen) => Object.assign({}, saved, { ok: false, saved: false, doubts: [{ capture_id: 1, row: 0, col: 1, answer: "1023", read: null, seen }] });
+  const few = await start((n) => (n < 3 ? odd(n === 1 ? 3 : 0) : Object.assign({}, saved, { unusable: [{ capture_id: 1, row: 0, col: 1, count: "1023", why: "x" }] })),
+    { state: "done", captures: 0, again: 0 });
+  await few.press("시작하기");
+  await type(few, "1023");
+  await few.press("여기까지만 하고 계산하기");
+  t.short = [text(one(few.win, ".teach .teach-q"))];
+  await few.press("1023이 맞아요");
+  t.short.push(text(one(few.win, ".teach .teach-q")));
+  await few.press("1023이 맞아요");
+  t.shortDone = few.stage();
+
+  // 되묻는 문장의 여섯 가지(전에 저장한 답·이번에 친 답 x 읽은 값·자릿수·더 많음): 저마다 span 둘(문장 하나씩)
+  const looks = [{ read: "1028", seen: null }, { read: null, seen: 3 }, { read: null, seen: 0 }];
+  const six = await start((n) => (n === 1 ? Object.assign({}, saved, { ok: false, saved: false, doubts: [5, 1].flatMap((capture_id) => looks.map((x) =>
+    Object.assign({ capture_id, row: 0, col: capture_id === 5 ? 3 : 1, answer: "1023" }, x))) }) : saved), { state: "done", captures: 0, again: 0 }, cells, {
+    answers: [{ capture_id: 5, row: 0, col: 3, count: "1023" }],
+    captures: { 1: { image_url: "/x.png", width: 400, height: 200, grid }, 5: { image_url: "/old.png", width: 400, height: 200, grid } } });
+  await six.press("시작하기");
+  await type(six, "1023");
+  await six.press("여기까지만 하고 계산하기");
+  t.six = [];
+  for (let i = 0; i < 6; i += 1) {
+    t.six.push(one(six.win, ".teach .teach-q").querySelectorAll("span").map(text));
+    await six.press("1023이 맞아요");
+  }
+
+  // 411을 41로 치고 맞다고 했다: 4도 1도 배운 것으로 치지 않고, 끝난 뒤에도 1이 든 다른 칸(14, 31)을 더 알려 줄 수 있다
+  const typo = ["411", "20", "34", "14", "31"].map((s, i) => ({ capture_id: 1, row: 0, col: i, shapes: [...s].map(Number), box: [3, 4, 20, 15] }));
+  const lost = { capture_id: 1, row: 0, col: 0 };
+  const none1 = Object.assign({}, saved, { missing: ["1", "5", "6", "7", "8", "9"], unusable: [Object.assign({ count: "41", why: "x" }, lost)] });
+  const one1 = await start((n) => (n === 1 ? Object.assign({}, none1, { ok: false, saved: false, doubts: [Object.assign({ answer: "41", read: null, seen: 3 }, lost)] })
+    : n === 2 ? none1 : Object.assign({}, none1, { missing: ["5", "6", "7", "8", "9"] })), { state: "done", captures: 0, again: 0 }, typo);
+  const col = () => Math.round(-parseFloat(one(one1.win, ".teach .glyph-crop img").style.props.left) / 6 / 53);
+  await one1.press("시작하기");
+  t.typo = { cols: [] };
+  while (one1.stage().includes("번째 칸") && t.typo.cols.length < 3) {        // 셋만 답하고 그만둔다
+    const c = col();
+    t.typo.cols.push(c);
+    await type(one1, ["41", "20", "34", "14", "31"][c]);
+    if (t.typo.cols.length === 1) t.typo.known = all(one1.win, ".teach-digits .is-known").map(text);
+  }
+  await one1.press("여기까지만 하고 계산하기");
+  await one1.press("41이 맞아요");
+  t.typo.done = one1.stage();
+  await one1.press("숫자 더 알려 주기");
+  t.typo.more = [];
+  while (one(one1.win, "#teach-input") && t.typo.more.length < 5) { const c = col(); t.typo.more.push(c); await type(one1, ["41", "20", "34", "14", "31"][c]); }
+  t.typo.sent = one1.posts[one1.posts.length - 1].answers.map((a) => [a.count, a.sure]);
+  t.typo.end = one1.stage();
 
   // 7이 캡처에 없고, 한 자리에만 나온 이름 없는 모양(숫자가 아닌 조각)이 많다. 21과 22는 같은 아이템이 캡처마다 같은 자리에 있는 것
   const words = ["1023", "4568", "91", "9", "4568", "1023"];
@@ -374,6 +446,69 @@ async function regexRun(out) {
   await go(win, "#/");
   await go(win, "#/regex");
   got.empty = text(one(win, "#main"));
+}
+
+// 답한 그림: 편집 서버에서만
+async function answersRun(out) {
+  const site = readSite(), cur = site.data.leagues.current;
+  let items = [{ id: 7, kind: "out", name: null, cells: 2, clash: false, image_url: "/api/answers/7/image" }, { id: 5, kind: "item", name: "<b>가짜</b>", cells: 1, clash: false, image_url: "/api/answers/5/image" }];
+  const kept = items;
+  let down = false;
+  const posts = [];
+  const fetch = async (url, init) => {
+    const p = new URL(url).pathname;
+    if (down) throw new Error("연결 못 함");
+    if (p === "/api/answers/restore") { posts.push([p, JSON.parse(init.body)]); items = kept; }
+    if (init && init.method === "POST" && p === "/api/answers/forget") { posts.push(JSON.parse(init.body)); items = items.filter((i) => i.id !== posts[posts.length - 1].id); }
+    const body = p === "/api/leagues" ? site.data.leagues : p === "/api/batches" ? site.data.batches[cur] : p === "/api/answers" ? { items } : p === "/api/answers/forget" ? { message: "지웠습니다." } : p === "/api/answers/restore" ? { message: "되돌렸습니다." } : p === "/api/edits" ? { edits: [] } : p === "/api/ping" ? { ok: true, server: "aaaa", rev: 0 }
+      : p === `/api/batches/${BID}` ? site.batches[BID].batch : null;
+    return { ok: !!body, status: body ? 200 : 404, json: async () => JSON.parse(JSON.stringify(body || { error: "없음" })) };
+  };
+  const win = boot(WEB, FILES, { token: "t0k", server: "aaaa", fetch, origin: "http://127.0.0.1:9/", hash: "#/todo" });
+  await settle();
+  const got = out.answers = { card: text(one(win, '[data-card="answers"]')), menu: menu(win) };
+  await go(win, "#/answers");
+  got.rows = all(win, ".an-row").map(text);
+  got.pic = one(win, ".an-pic").getAttribute("src");
+  await press(button(one(win, ".an-row"), "지우기"));
+  got.posts = posts;
+  got.left = all(win, ".an-row").map(text);
+  await press(button(one(win, ".edit-toast"), "되돌리기"));
+  got.back = [all(win, ".an-row").length, text(one(win, ".edit-toast span"))];
+  // 엇갈린 답 셋(3-1, 2-3)이 다른 그림 사이에 떨어져 있어도 한데 모이고, 까닭과 할 일이 글로 보인다
+  const some = (id, name, clash) => ({ id, kind: name ? "item" : "out", name, cells: 1, clash: !!clash, clash_with: clash || null, image_url: `/api/answers/${id}/image` });
+  items = [some(9, "가"), some(3, "나", 1), some(8, "다"), some(2, null, 3), some(1, "라", 3)];
+  await go(win, "#/todo");
+  await go(win, "#/answers");
+  got.order = all(win, ".an-row").map((r) => Number(r.dataset.answer));
+  got.clash = all(win, ".an-clash").map((c) => [text(c.querySelector("p")), c.querySelectorAll(".an-row").length]);
+  // 서버가 꺼짐: 보던 화면의 단추가 잠기고, 어느 화면으로 가도 같은 안내만 나온다. 다시 닿으면 화면을 다시 읽는다
+  await go(win, `#/batch/${BID}`);
+  const names = ["이름 바꾸기", "묶음 추가", "편집 기록", "편집 끝내기"];
+  const locked = () => names.map((n) => { const b = all(win, "button").find((x) => text(x) === n); return b ? b.disabled : null; });
+  got.before = locked();
+  down = true;
+  win.fire("focus");
+  await settle();
+  got.locked = locked();
+  got.said = [one(win, ".edit-toast").hidden, !!one(win, "#main .server-off")];
+  got.open = all(win, "[data-edit]").filter((b) => !b.disabled).length;
+  got.off = [];
+  for (const to of ["#/options", "#/unknown", "#/glyphs", "#/deaths", "#/regex", "#/answers"]) {
+    await go(win, to);
+    got.off.push([text(one(win, "#main .notice")), !!button(one(win, "#main"), "다시 불러오기")]);
+    got.twice = (got.twice || []).concat(all(win, ".edit-toast").filter((x) => !x.hidden).length);
+  }
+  got.foot = one(win, ".edit-foot-note").hidden;
+  got.reloads = win.reloads;
+  down = false;
+  win.fire("focus");
+  await settle();
+  got.reloads = [got.reloads, win.reloads];
+  items = [];
+  const fresh = boot(WEB, FILES, { token: "t0k", server: "aaaa", fetch, origin: "http://127.0.0.1:9/", hash: "#/answers" });
+  await settle();
+  got.empty = text(one(fresh, "#main"));
 }
 
 // 사망: 정적 화면과 편집 서버
@@ -569,6 +704,7 @@ async function httpRun(out) {
   await priceRun(out);
   await leagueRun(out);
   await regexRun(out);
+  await answersRun(out);
   await deathsRun(out);
   await learnRun(out);
   await teachRun(out);

@@ -22,8 +22,8 @@
 - 캡처할 때는 화면 이미지만 저장한다. 아이템 인식(분석)은 따로 띄운 프로세스가 한다(캡처 직후 analyze-capture, 나머지는 stats).
 
 - 캡처에 찍힌 경로석·서판(들고 다니는 것)과 주얼은 보상에도 모름 칸에도 넣지 않는다(사용자 결정 2026-12-22, 23). 뺀 칸은
-  captures.excluded에 자리와 종류만 남긴다. 여러 칸짜리 아이템(장비)도 직사각형 하나로 같은 곳에 남긴다.
-- 어느 종류까지 가려 봤는지(와 글자를 읽은 방법, inventory.READ·large.PLAIN)는 captures.judged에 남긴다(아이콘을 받기 전에 분석한 캡처, 나중에 생긴 종류). 가려 보지 않은
+  captures.excluded에 자리와 종류만 남긴다. 붉은 바탕의 모르는 칸(미확인이거나 쓸 수 없는 장비)도 같다(2026-12-25). 여러 칸짜리 아이템(장비)도 직사각형 하나로 같은 곳에 남긴다.
+- 어느 종류까지 가려 봤는지(와 글자를 읽은 방법, inventory.READ·large.PLAIN·vet.DOUBT)는 captures.judged에 남긴다(아이콘을 받기 전에 분석한 캡처, 나중에 생긴 종류). 가려 보지 않은
   종류가 있으면 stats가 모름 칸만 한 번 다시 본다(analysis.recheck, recheck_large).
 
 서판·경로석 (사용자가 Ctrl+C로 복사한 텍스트를 등록 키로 등록)
@@ -134,6 +134,24 @@ CREATE TABLE IF NOT EXISTS trash (
     data TEXT NOT NULL              -- 원래 행(JSON, 모든 칸)
 );
 CREATE INDEX IF NOT EXISTS trash_ident ON trash (kind, ident);
+CREATE TABLE IF NOT EXISTS answers (    -- 사용자가 답한 칸의 그림(remember.py). 편집 기록에서 뽑으므로 지워도 다시 만들어진다. 리그와 무관
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reward_id INTEGER NOT NULL UNIQUE,      -- 답한 보상 줄(rewards나 trash)
+    edit_id INTEGER NOT NULL,
+    capture_id INTEGER NOT NULL,
+    row INTEGER NOT NULL,
+    col INTEGER NOT NULL,
+    cell INTEGER NOT NULL,          -- 칸 크기(px)
+    kind TEXT NOT NULL,             -- 'item'(아이템을 정함), 'out'(보상 아님)
+    item_id TEXT,
+    category TEXT,
+    name TEXT,
+    picture BLOB,                   -- 칸의 픽셀(RGB, zlib). NULL이면 같은 그림이 same_as에 있거나 기억할 그림이 없다(거의 빈 칸)
+    same_as INTEGER,                -- 같은 그림, 같은 답인 answers.id
+    clash INTEGER,                  -- 같은 그림인데 답이 다른 answers.id(화면에 알리는 데만 쓴다)
+    learned_at TEXT NOT NULL,
+    forgotten_at TEXT               -- 사용자가 지운 때. 쓰지 않고, 같은 편집에서 다시 만들지도 않는다
+);
 CREATE TABLE IF NOT EXISTS area_names (
     area TEXT PRIMARY KEY,          -- 지역 ID(runs.area)
     name TEXT NOT NULL              -- 게임이 로그에 적은 이름(게임 언어)
@@ -170,6 +188,7 @@ COLUMNS = {
         ("source", "TEXT"),         # 'manual'(손으로 추가), 'edited'(손으로 고침). 다시 분석해도 덮어쓰지 않는다
         ("rows", "INTEGER"),        # 여러 칸짜리 시세 아이템이 차지한 행 수와 열 수((row, col)이 첫 칸). NULL이면 한 칸
         ("cols", "INTEGER"),
+        ("remembered", "INTEGER"),  # 사용자가 전에 답한 그림이라 그 답으로 정한 줄이면 answers.id
     ],
 }
 
@@ -628,9 +647,10 @@ class Store:
 
     def unjudged(self, kinds=ICON_KINDS):
         """분석했지만 뺄 종류 kinds 중 가려 보지 않은 것이 있는 캡처(완료 판)
-        [dict(id, taken_at, image, grid, cells, shifts, known, named, gone, excluded)].
+        [dict(id, taken_at, image, grid, cells, counts, sure, shifts, known, named, gone, excluded)].
         cells: 다시 볼 모름 칸 {(행, 열): 보상 줄 id}. 아이템을 모르고, 분석에서 온 그대로이고, 사용자가 고친 적이 없는 칸만.
         shifts: 알아본 칸들이 옮겨 간 양(vision.scan의 shifts). known: 한 칸짜리로 아는 칸들(아이템을 아는 칸, 이미 뺀 칸).
+        counts: 그 모름 칸들의 개수. sure: 분석이 알아본 그대로인 한 칸짜리 {(행, 열): (보상 줄 id, 아이템 id, (dx, dy))}.
         named: 그중 사용자가 아이템을 정한 칸들. gone: 이미 뺀 칸들. excluded: 뺀 것(excluded_list)."""
         out = {}
         for cid, taken, image, grid, excluded, judged in self.db.execute(
@@ -640,21 +660,24 @@ class Store:
             if set(kinds) <= judged_kinds(judged, excluded):
                 continue
             gone = {at for e in excluded_list(excluded) for at in excluded_area(e)}
-            out[cid] = {"id": cid, "taken_at": taken, "image": image, "grid": json.loads(grid), "cells": {}, "shifts": [],
+            out[cid] = {"id": cid, "taken_at": taken, "image": image, "grid": json.loads(grid), "cells": {}, "counts": {}, "sure": {}, "shifts": [],
                         "named": self.named_cells(cid), "known": set(gone), "gone": gone, "excluded": excluded_list(excluded)}
         if not out:
             return []
         edited = self._edited_rewards()
-        for wid, cid, row, col, dx, dy, item, source, rows, cols in self.db.execute(
-                "SELECT id, capture_id, row, col, dx, dy, item_id, source, rows, cols FROM rewards WHERE row >= 0"):
+        for wid, cid, row, col, dx, dy, item, source, rows, cols, count, remembered in self.db.execute(
+                "SELECT id, capture_id, row, col, dx, dy, item_id, source, rows, cols, count, remembered FROM rewards WHERE row >= 0"):
             if cid not in out:
                 continue
             if item is not None:
                 out[cid]["known"] |= reward_area(row, col, rows, cols)
                 if source is None and not rows:
                     out[cid]["shifts"].append((dx, dy))
+                    if wid not in edited and not remembered:      # 사용자의 답으로 정한 칸은 의심하지 않는다
+                        out[cid]["sure"][row, col] = (wid, item, (dx or 0, dy or 0))
             elif source is None and wid not in edited:
                 out[cid]["cells"][row, col] = wid
+                out[cid]["counts"][row, col] = count
         return list(out.values())
 
     def save_excluded(self, capture_id, taken_at, found, kinds=ICON_KINDS, boxes=()):
@@ -675,6 +698,25 @@ class Store:
                 json.dumps(entries), ",".join(sorted(judged_kinds(now[1], now[0]) | set(kinds))),
                 count_unknown(self.db, capture_id), capture_id))
         return len(gone)
+
+    def save_doubt(self, capture_id, taken_at, ids, kind, again):
+        """분석이 알아본 줄 가운데 믿지 못할 ids를 모름으로 되돌린다(이름은 후보로 남긴다). 되돌린 수. kind: judged에 남길 것.
+        again: 되돌린 것이 있을 때 judged에서 뺄 것(그 방법으로 다시 보게)."""
+        with self.db:
+            if not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
+            now = self.db.execute("SELECT excluded, judged FROM captures WHERE id=? AND taken_at=? AND analyzed_at IS NOT NULL",
+                                  (capture_id, taken_at)).fetchone()
+            if now is None or kind in judged_kinds(now[1], now[0]):
+                return 0
+            touched = self._edited_rewards()
+            undone = sum(self.db.execute(
+                "UPDATE rewards SET item_id=NULL, category=NULL, guess=name, name=NULL WHERE id=? AND capture_id=? AND source IS NULL"
+                " AND item_id IS NOT NULL", (wid, capture_id)).rowcount for wid in ids if wid not in touched)
+            judged = judged_kinds(now[1], now[0]) - ({again} if undone else set()) | {kind}
+            self.db.execute("UPDATE captures SET judged=?, unknown=? WHERE id=?",
+                            (",".join(sorted(judged)), count_unknown(self.db, capture_id), capture_id))
+        return undone
 
     def _touched(self, capture_id):
         """그 캡처에서 사용자가 손댄 칸들: 추가하거나 고친 줄의 칸과 지운 줄의 칸(여러 칸짜리면 차지한 칸 모두)."""
@@ -779,10 +821,10 @@ class Store:
         self.db.execute("DELETE FROM rewards WHERE capture_id=? AND source IS NULL"
                         f" AND id NOT IN ({', '.join('?' * len(hold))})", (capture_id, *hold))
         self.db.executemany(
-            "INSERT INTO rewards (capture_id, row, col, dx, dy, item_id, category, name, count, guess, rows, cols)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO rewards (capture_id, row, col, dx, dy, item_id, category, name, count, guess, rows, cols, remembered)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [(capture_id, c["row"], c["col"], c["dx"], c["dy"], c["item_id"], c["category"], c["name"],
-              c["count"], c["guess"], c.get("rows"), c.get("cols")) for c in cells])
+              c["count"], c["guess"], c.get("rows"), c.get("cols"), c.get("remembered")) for c in cells])
         unknown = count_unknown(self.db, capture_id)
         self.db.execute("UPDATE captures SET analyzed_at=?, unknown=?, excluded=?, judged=? WHERE id=?",
                         (analyzed_at, unknown, None if excluded is None else json.dumps(excluded),

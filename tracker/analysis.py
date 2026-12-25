@@ -3,13 +3,14 @@
 캡처할 때는 이미지만 저장하고, 분석은 따로 띄운 프로세스가 한다: 캡처 직후 은신처에서 analyze-capture(capturevalue.py),
 못 한 것은 stats. 맵핑 중에 무거운 인식을 돌리지 않기 위해서다. 분석은 저장된 파일만 읽고 화면을 다시 캡처하지 않는다.
 경로석·서판·주얼로 알아본 칸은 보상에도 모름 칸에도 넣지 않고 뺀 칸으로만 남긴다(captures.excluded, 사용자 결정 2026-12-22, 23).
-여러 칸짜리 아이템(장비)도 직사각형 하나로 찾아 같은 곳에 남긴다(large.py).
+여러 칸짜리 아이템(장비)도 직사각형 하나로 찾아 같은 곳에 남긴다(large.py). 붉은 바탕의 모르는 칸(미확인이거나 쓸 수 없는
+장비)도 그렇다(vet.py, 사용자 결정 2026-12-25).
 같은 캡처를 다시 분석하면 그 캡처의 보상을 새 결과로 바꾼다(가격은 묶음의 시세표에 있으므로 그대로다).
 """
 import json
 import os
 
-from . import large, marks_files, multicell
+from . import large, marks_files, multicell, vet
 from .capture import LocalGrid
 from .inventory import READ, excluded_cells, to_records
 from .png import read_png
@@ -117,6 +118,7 @@ def reread(store, image_dir, load_recognizer, made_at, now, log=print, stop=None
         shifts = store.db.execute("SELECT dx, dy FROM rewards WHERE capture_id=? AND source IS NULL AND item_id IS NOT NULL"
                                   " AND row >= 0 AND rows IS NULL", (cid,)).fetchall()
         for row, col, match in vision.scan(rows, grid, rec.matcher, 0, nameless, shifts) if nameless else ():
+            match = vet.look(rows, grid, row, col, match, rec.matcher, rec.reader, rec.vet)
             candidates = rec.names.get(match.key, []) if match.key else []
             if candidates and match.key not in rec.excluded:
                 item = pick_item(candidates, rec.reader.mark(rows, *grid.origin(col, row)) if len(candidates) > 1 else None,
@@ -190,6 +192,67 @@ def recheck(store, image_dir, load_matcher, log=print, kinds=ICON_KINDS):
     if look:
         log(f"  모름 칸 {removed}개를 뺐습니다({kind_names(kinds)})."
             + (f" 이미지를 읽지 못한 캡처 {unread}개는 그대로 두었습니다." if unread else ""))
+    return done, removed
+
+
+def recheck_doubt(store, image_dir, load_matcher, names, params, log=print, stop=None):
+    """빈칸 같은 맞음(vet.doubtful)을 가려 보기 전에 분석한 캡처에서, 알아본 칸이 그런 것이면 한 번 모름으로 되돌린다(장비의 거의 빈
+    조각을 작은 아이콘으로 기록한 것). 사용자가 고친 적이 있는 칸은 건드리지 않는다. 되돌린 캡처는 recheck_large가 덩어리를 다시 찾는다.
+    names: {아이콘 키: [아이템]}. params: vet.params. (다시 본 캡처 수, 되돌린 칸 수)."""
+    from . import marks, vision
+    icons = {item["id"]: key for key, items in names.items() for item in items}
+    matchers, done, undone = {}, 0, 0
+    for t in store.unjudged((vet.DOUBT,)):
+        if stop and stop():
+            break
+        bad = []
+        if t["sure"]:
+            try:
+                _, _, rows = read_png(os.path.join(image_dir, t["image"]))
+            except Exception:       # 없거나 깨진 파일. 가려 보지 않은 채로 둔다
+                continue
+            grid = grid_from(t["grid"])
+            if grid.cell not in matchers:
+                matchers[grid.cell] = load_matcher(grid)[0]
+            matcher, checked = matchers[grid.cell], marks.checked(params["checked"], grid.cell)
+            for (row, col), (wid, item, shift) in t["sure"].items():
+                x, y = grid.origin(col, row)
+                red, key = vet.is_red(rows, x, y, grid.cell, params), icons.get(item)
+                if not (checked or red) or not matcher.knows(key):
+                    continue
+                score = matcher.rank(vision.cell_signature(rows, x + shift[0], y + shift[1], grid.cell), (key,))[0][0]
+                if vet.doubtful(rows, x, y, grid.cell, matcher, key, score, shift, params, red):
+                    bad.append(wid)
+            done += 1
+        undone += store.save_doubt(t["id"], t["taken_at"], bad, vet.DOUBT, large.PLAIN)
+    if undone:
+        log(f"  장비의 한 조각을 아이템으로 잘못 적은 것 같은 {undone}칸을 모름으로 되돌렸습니다.")
+    return done, undone
+
+
+def recheck_red(store, image_dir, load_matcher, names, params, log=print):
+    """붉은 바탕(vet.unusable)을 가려 보기 전에 분석한 캡처의 모름 칸을 한 번 다시 보고, 붉은 칸이면 뺀다. (다시 본 캡처 수, 뺀 칸 수)."""
+    from . import vision
+    matchers, done, removed = {}, 0, 0
+    for t in store.unjudged((vet.KIND,)):
+        out = {}
+        if t["cells"]:
+            try:
+                _, _, rows = read_png(os.path.join(image_dir, t["image"]))
+            except Exception:       # 없거나 깨진 파일. 가려 보지 않은 채로 둔다
+                continue
+            grid = grid_from(t["grid"])
+            red = {at for at in t["cells"] if vet.is_red(rows, *grid.origin(at[1], at[0]), grid.cell, params)}
+            if red and grid.cell not in matchers:
+                matchers[grid.cell] = load_matcher(grid)[0]
+            for row, col, match in vision.scan(rows, grid, matchers[grid.cell], 0, red, t["shifts"]) if red else ():
+                match = vet.look(rows, grid, row, col, match, matchers[grid.cell], None, params)
+                if match.key not in matchers[grid.cell].excluded and vet.unusable(rows, grid, row, col, match, t["counts"][row, col], names, params):
+                    out[t["cells"][row, col]] = [row, col, vet.KIND]
+            done += 1
+        removed += store.save_excluded(t["id"], t["taken_at"], out, (vet.KIND,))
+    if removed:
+        log(f"  지난 캡처의 모름 칸 가운데 붉은 바탕(미확인이거나 쓸 수 없는 장비) {removed}칸을 뺐습니다.")
     return done, removed
 
 

@@ -23,6 +23,7 @@ function server(state) {
   const win = boot(WEB, ["api.js", "edit.js"], { token: "t0k", server: "aaaa", fetch, origin: "http://127.0.0.1:9/", hash: "#/batch/3", title: "poe2-tracker 통계" });
   const h = (tag, attrs, ...kids) => {
     const el = win.document.createElement(tag);
+    if (attrs && attrs.text) el.textContent = attrs.text;
     el.append(...kids.filter((k) => k instanceof win.Node));
     return el;
   };
@@ -52,6 +53,7 @@ function server(state) {
   win.fire("focus");
   await wait();
   out.dead = [win.reloads, win.TrackerEdit.alive()];
+  out.deadText = win.document.body.textContent.includes("편집 서버가 꺼졌습니다. 오버레이의 [통계]로 다시 여세요.");
   Object.assign(state, { down: false, id: "bbbb", view: "#/glyphs" });
   win.fire("focus");
   await wait();

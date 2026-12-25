@@ -235,7 +235,7 @@ class Stored(EditBase):
             M.scan_image({"inventory_grid": {"x": 8, "y": 8, "pitch": 53, "cols": 4, "rows": 3}}, self.image, None, None)
         self.assertIn("1행  2열  장비(2x3칸)  (보상에서 뺌)", out.getvalue())
         self.assertIn("아이템 2칸 중 0칸 인식, 2칸 모름", out.getvalue())
-        self.assertIn("장비 1개 뺌", out.getvalue())
+        self.assertIn("뺀 것 1: 장비 1", out.getvalue())
 
     def test_new_capture(self):
         self.analyze({})
@@ -243,7 +243,7 @@ class Stored(EditBase):
         run = self.build()["run"][str(self.run1)]
         self.assertEqual((run["run"]["excluded_cells"], run["run"]["excluded_kinds"]), (0, {"large": 1}))
         self.assertEqual(run["excluded"], [{"capture_id": self.cid, "row": 0, "col": 1, "kind": "large", "rows": 3, "cols": 2}])
-        self.assertIn("장비 1개 뺌", report.text(report.collect(self.store.db, self.basis), self.basis))
+        self.assertIn("뺀 것 1: 장비 1", report.text(report.collect(self.store.db, self.basis), self.basis))
         self.assertEqual({t["id"] for t in self.store.unjudged()} & {self.cid}, {self.cid})   # 경로석·서판은 아직 안 가려 봄
 
     def test_old_capture_is_looked_at_once_and_ends_the_same(self):
@@ -321,7 +321,7 @@ class Stored(EditBase):
         self.assertEqual(excluded_kinds([None, "x", '[[0, 1, "tablet"], [1, 1, "large", 2, 2]]']), {"tablet": 1, "large": 1})
         self.assertEqual((judged_kinds(None, None), judged_kinds(None, "[]"), judged_kinds("", None)),
                          (set(), {"waystone", "tablet"}, set()))
-        self.assertEqual(report.excluded_text({"waystone": 2, "large": 1}), "경로석 2칸, 장비 1개 뺌")
+        self.assertEqual(report.excluded_text({"waystone": 2, "large": 1}), "뺀 것 3: 경로석 2 · 장비 1")
         self.assertEqual(report.excluded_text({}), "")
 
 

@@ -20,7 +20,8 @@ REASONS = {
 }
 WITHOUT = "숫자를 읽지 않고 분석해 개수를 모릅니다. 숫자를 한 번 알려 주면 값이 나옵니다."
 NOTHING = "값을 알 수 있는 아이템이 없습니다."
-KINDS = (("waystone", "경로석"), ("tablet", "서판"), ("jewel", "주얼"), ("large", "장비"))
+KINDS = (("waystone", "경로석"), ("tablet", "서판"), ("jewel", "주얼"), ("unusable", "붉은 바탕 장비"),
+         ("remembered", "답한 그림"), ("large", "장비"))
 
 
 def div(value):
@@ -70,14 +71,17 @@ def headline(value):
 
 
 def cells(run):
-    """'아이템 13칸 · 모름 1칸 · 뺀 것 3개(경로석·장비)'. 장비는 여러 칸이어도 하나로 센다."""
+    """옆 창의 줄들: '아이템 13칸 · 모름 1칸', '뺀 것 3: 경로석 2 · 장비 1'(통계와 같은 모양, report.excluded_text). 장비는 여러 칸이어도
+    하나로 센다. 옆 창의 폭(320px)을 넘지 않게 뺀 것은 따로 한 줄이고, 종류가 셋을 넘으면 셋씩 나눈다."""
     parts = [f"아이템 {run['items']}칸"]
     if run["unknown"]:
         parts.append(f"모름 {run['unknown']}칸")
     out = run["excluded"]
-    if sum(out.values()):
-        parts.append(f"뺀 것 {sum(out.values())}개({'·'.join(name for kind, name in KINDS if out.get(kind))})")
-    return " · ".join(parts)
+    kinds = [f"{name} {out[kind]}" for kind, name in KINDS if out.get(kind)]
+    rows = [" · ".join(kinds[i:i + 3]) for i in range(0, len(kinds), 3)]
+    if rows:
+        rows[0] = f"뺀 것 {sum(out.values())}: {rows[0]}"
+    return [" · ".join(parts), *rows]
 
 
 def left_out(row, how=False):
@@ -101,11 +105,11 @@ def lines(value, occupied, now=None):
         return "", [seen, REASONS[state]], state == "marks"
     run = value["run"]
     if value.get("without") and not has_value(value):
-        return "", [cells(run), WITHOUT], True
+        return "", [*cells(run), WITHOUT], True
     basis = f"시세 기준 {age(value['as_of'], now)}"
     if not has_value(value):
-        return "", [NOTHING, cells(run), *left_out(run, True), basis], False
-    return headline(value), [cells(run), *left_out(run, True), basis], False
+        return "", [NOTHING, *cells(run), *left_out(run, True), basis], False
+    return headline(value), [*cells(run), *left_out(run, True), basis], False
 
 
 def fill(model, value, occupied, now=None):

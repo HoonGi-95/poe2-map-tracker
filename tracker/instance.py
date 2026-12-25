@@ -105,6 +105,15 @@ def request_quit(data_dir, kernel=None):
         k.CloseHandle(h)
 
 
+def running(data_dir, kernel=None):
+    """이 데이터 폴더의 watch가 켜져 있는지(이름 있는 이벤트가 있는지만 본다. 알리지 않는다)."""
+    k = kernel or _kernel()
+    h = k.OpenEventW(EVENT_MODIFY_STATE, False, names(data_dir)[1])
+    if h:
+        k.CloseHandle(h)
+    return bool(h)
+
+
 def saved_status(store):
     """두 번째로 켠 프로그램이 보는 기록 상태(DB에서 읽기만). overlay_view.quit_question이 받는 모양.
     맵 안인지는 로그를 따라가는 watch만 알므로, 열린 묶음의 마지막 판이 진행 중(active)이면 맵 안으로 본다."""

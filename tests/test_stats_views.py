@@ -127,6 +127,35 @@ class StatsViews(unittest.TestCase):
             {"op": "move", "id": 2, "step": -1}, {"op": "delete", "id": 2}])
         self.assertIn("아직 없습니다", r["empty"])
 
+    def test_answers(self):
+        r = self.out["answers"]
+        self.assertIn("기억해", r["card"])
+        self.assertEqual(r["rows"], ["보상 아님답한 칸 2개지우기", "<b>가짜</b>답한 칸 1개지우기"])
+        self.assertEqual((r["pic"], r["posts"]), ("/api/answers/7/image", [{"id": 7}, ["/api/answers/restore", {"id": 7}]]))
+        self.assertEqual(r["back"], [2, "되돌렸습니다."])
+        self.assertEqual(r["order"], [3, 2, 1, 9, 8])       # 엇갈린 것끼리 맨 앞에
+        (said, n), = r["clash"]
+        self.assertEqual(n, 3)
+        self.assertIn("같은 그림에 답이 엇갈립니다: 나 / 보상 아님 / 라.", said)
+        self.assertIn("틀린 쪽을 지우면", said)
+        self.assertEqual(len(r["left"]), 1)
+        self.assertIn("아직 없습니다", r["empty"])
+
+    def test_server_off_says_the_same_everywhere(self):
+        r = self.out["answers"]
+        self.assertEqual((r["before"], r["locked"], r["open"]), ([False] * 4, [True] * 4, 0))
+        off = "편집 서버가 꺼졌습니다. 오버레이의 [통계]로 다시 여세요."
+        self.assertEqual(r["off"], [[off, False]] * 6)
+        self.assertEqual(r["reloads"], [0, 1])
+        self.assertEqual(r["said"], [False, False])     # 보던 화면에는 안내가 없으니 알림 줄로 알린다
+        self.assertEqual(r["twice"], [0] * 6)           # 본문에 안내가 있으면 알림 줄은 감춘다
+        self.assertTrue(r["foot"])                      # "닫으면 저절로 꺼집니다"는 이미 꺼졌으면 숨긴다
+
+    def test_hidden_buttons_stay_hidden_when_disabled(self):
+        """서버가 꺼지면 .btn:disabled의 반투명이 숨겨 둔 [삭제]를 드러내던 것."""
+        with open(os.path.join(ROOT, "web", "style.css"), encoding="utf-8") as f:
+            self.assertIn(".bcard .row-del:disabled { visibility: hidden; }", f.read())
+
     def test_deaths(self):
         self.assertEqual(self.out["deaths"]["menu"], "사망")
         r = self.out["deathsEdit"]
@@ -210,10 +239,41 @@ class StatsViews(unittest.TestCase):
         self.assertEqual(t["buttons"], ["4567이 맞아요", "고칠게요"])
         self.assertEqual([[a["count"], a["sure"]] for a in t["posts"][1]["answers"]], [["1023", False], ["4567", True], ["89", False], ["12", False], ["4", False]])
         self.assertIn("다 됐습니다. 캡처 7장을 계산했습니다.", t["done"])
-        self.assertIn("8, 9는 캡처에 아직 나오지 않았습니다", t["done"])
+        self.assertIn("8, 9는 캡처에서 아직 찾지 못했습니다", t["done"])
         self.assertEqual(t["see"], ["#/", True])
         self.assertIn("은신처에서 [통계]를 누르면 계산합니다", t["inMap"])
         self.assertEqual([a["count"] for a in t["early"]], ["1023"])         # [여기까지만 하고 계산하기]
+
+    def test_a_saved_answer_is_asked_again_with_its_picture_and_as_an_old_one(self):
+        """전에 저장한 답을 되물을 때: 오래된 캡처라도 그림이 나오고, 방금 친 것처럼 묻지 않는다."""
+        t = self.out["teach"]
+        self.assertEqual(t["old"], [
+            {"q": ["전에 41이라고 알려 주셨는데 411처럼 보입니다. 맞게 알려 주셨나요?", "칸 왼쪽 위의 숫자는?"], "src": "/old.png", "frame": False},
+            {"q": ["전에 89라고 알려 주셨는데 88처럼 보입니다. 맞게 알려 주셨나요?", "노란 테두리 안의 숫자는?"], "src": "/x.png", "frame": True},
+            {"q": ["1023이라고 치셨는데 1028처럼 보입니다. 맞게 치셨나요?", "노란 테두리 안의 숫자는?"], "src": "/x.png", "frame": True}])
+        first, second = ({(a["capture_id"], a["col"]): (a["count"], a["sure"]) for a in p["answers"]} for p in t["oldPosts"])
+        self.assertEqual(first, {(5, 3): ("41", False), (5, 4): ("12", True), (1, 3): ("89", False), (1, 1): ("1023", False)})
+        self.assertEqual(second, {(5, 3): ("411", True), (5, 4): ("12", True), (1, 3): ("89", True), (1, 1): ("1023", True)})
+
+    def test_a_wrong_number_of_digits_is_asked_without_a_reading(self):
+        """모르는 숫자가 든 칸을 잘못 치면 읽은 값 대신 숫자가 몇 개로 보이는지 말한다. 쓰지 못한 칸이 있으면 캡처에 없다고 하지 않는다."""
+        t = self.out["teach"]
+        self.assertEqual(t["short"], ["1023이라고 치셨는데 숫자가 3개로 보입니다. 맞게 치셨나요?", "1023이라고 치셨는데 숫자가 더 많아 보입니다. 맞게 치셨나요?"])
+        self.assertIn("8, 9는 아직 익히지 못했습니다", t["shortDone"])
+        looks = ("1028처럼 보입니다.", "숫자가 3개로 보입니다.", "숫자가 더 많아 보입니다.")
+        self.assertEqual(t["six"], [[f"전에 1023이라고 알려 주셨는데 {x}", "맞게 알려 주셨나요?"] for x in looks]
+                         + [[f"1023이라고 치셨는데 {x}", "맞게 치셨나요?"] for x in looks])      # 줄은 두 문장 사이에서만 바뀐다
+
+    def test_a_confirmed_typo_does_not_end_the_teaching(self):
+        """411을 41로 치고 맞다고 해도 1이 든 다른 칸을 더 알려 줄 수 있고, 안내도 그렇게 말한다."""
+        t = self.out["teach"]["typo"]
+        self.assertEqual((t["cols"][0], t["known"]), (0, []))       # 41로 친 411은 4도 1도 가르치지 못한다
+        self.assertIn("아직 익히지 못했습니다. 아직 묻지 않은 칸이 캡처에 있습니다. 그런 칸을 더 알려 주시면 익힙니다.", t["done"])
+        self.assertNotIn("나중에 나오면", t["done"])
+        self.assertEqual(set(t["cols"] + t["more"]) & {3, 4}, {3, 4})     # 1이 든 두 칸(14, 31)을 모두 물었다
+        self.assertTrue(t["more"])
+        self.assertIn(["41", True], t["sent"])
+        self.assertIn("나중에 나오면", t["end"])            # 더 물을 칸이 없다
 
     def test_teaching_stops_when_the_missing_digit_is_not_there(self):
         """캡처에 없는 숫자를 찾으려고 숫자 없는 칸을 계속 묻지 않는다. 첫 화면의 칸 수와 묻는 수가 비슷하다."""
@@ -222,7 +282,7 @@ class StatsViews(unittest.TestCase):
         self.assertEqual(set("".join(t["noisy"])) - {"-"}, set("012345689"))
         promised = int(re.search(r"칸 (\d+)개쯤", t["promised"])[1])
         self.assertLessEqual(abs(promised - len(t["noisy"])), 2, (promised, t["noisy"]))
-        self.assertIn("7은 캡처에 아직 나오지 않았습니다", t["noisyDone"])
+        self.assertIn("7은 캡처에서 아직 찾지 못했습니다", t["noisyDone"])
 
     def test_best_is_never_below_average(self):
         """최고·최저는 평균에 들어간 묶음 중에서 고른다. 기록 중인 묶음도."""
@@ -302,7 +362,7 @@ class StatsViews(unittest.TestCase):
 
     def test_excluded_waystones_and_tablets(self):
         o = self.out["excluded"]
-        self.assertEqual(o["line"], "경로석·주얼 2칸, 장비 1개 뺌")
+        self.assertEqual(o["line"], "뺀 것 3: 경로석 1 · 주얼 1 · 장비 1")
         self.assertEqual(o["marks"], 3)      # 장비는 여러 칸이어도 상자 하나
         self.assertIn("점선은 뺀 경로석·주얼·장비", o["note"])
         self.assertEqual(o["none"], [None, 0, False])       # 뺀 칸이 없는 판에는 아무것도 보이지 않는다

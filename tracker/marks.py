@@ -176,6 +176,7 @@ class _Line:
         a, b = spec["anchor_at"]
         self.anchor_at = (round(a * scale) - self.x0, round(b * scale) - self.x0)
         self.glyphs = [_Glyph(name, rows) for name, rows in spec["glyphs"].items()]
+        self.exact = [_Glyph(name, rows) for name, rows in (spec.get("exact") or {}).items()]
 
     def _best(self, area, spots, limit=LOOSE):
         """spots: [(x, y)]. 글자마다 limit 안에서 가장 잘 맞은 자리, 어긋남 순."""
@@ -244,6 +245,46 @@ class _Line:
 
     def crisp(self, rows, cx, cy):
         return crisp_area(rows, cx + self.x0, cy + self.y0, self.w, self.h, self.crisp_height)
+
+    def read_exact(self, rows, cx, cy):
+        line = self.placed_exact(rows, cx, cy)
+        return "".join(p.glyph.name for p in line) if line else None
+
+    def placed_exact(self, rows, cx, cy):
+        """또렷한 화면에서 숫자 줄을 픽셀 그대로 겹쳐 읽는다(marks_learn.exact). 한 픽셀도 어긋나지 않을 때만 놓인 글자들을, 아니면 None(다른 방법으로 읽는다).
+        게임은 같은 숫자를 늘 같은 픽셀로 그리고 검은 테두리를 두른다. 획과 테두리가 모두 맞으면, 획에 닿은 밝은 아이콘은 숫자가 아니다."""
+        if not self.exact or self.crisp_height is None or self.crisp_height < CRISP_HEIGHT:
+            return None
+        area = self.area(rows, cx, cy, crisp=True)
+        line = []
+        spots = self._anchor_spots
+        while True:
+            hits = [_Placed(0.0, g, x, y) for g in self.exact for x, y in spots(g) if g.miss(area, x, y, 0.0) == 0]
+            if not hits:
+                break
+            first = min(hits, key=lambda p: p.x)
+            if any(p.x < first.x + first.glyph.w // 2 for p in hits if p is not first):
+                return None         # 같은 자리에 둘이 맞는다
+            line.append(first)
+            if len(line) > self.max_glyphs:
+                return None
+            end = first.x + first.glyph.w
+
+            def spots(g, end=end, y=first.y):
+                return ((end - k, y + dy) for k in JOIN for dy in (-1, 0, 1))
+        if not line:
+            return None
+        # 줄 옆에 글자일 수 있는 것이 남았으면(익히지 않은 숫자 등) 여기서 읽지 않는다. 줄의 위나 아래로 벗어난 획은 아이콘이다
+        top, bottom = min(p.y for p in line), max(p.y + p.glyph.h for p in line)
+        ink, dark = area.pixels()
+        used = {(x, y) for p in line for y in range(p.y, p.y + p.glyph.h) for x in range(p.x, p.x + p.glyph.w)
+                if p.glyph.ink[y - p.y] >> (x - p.x) & 1}
+        rest = marks_parts.components({(x, y) for x, y in ink - used if top <= y < bottom}, False)
+        apart = max(1, round(APART * self.scale))
+        if marks_parts.anything(rest, ink, dark, area.w, area.h, self.crisp_height, line[0].x - apart,
+                                line[-1].x + line[-1].glyph.w + apart, marks_parts.CRISP_TRACE):
+            return None
+        return line
 
     def _explained(self, area, line, trace=marks_parts.TRACE):
         """놓인 글자들이 영역의 글자 같은 획을 다 설명하는가. 기준 모양에 없는 숫자가 있으면 False가 된다:
@@ -345,7 +386,7 @@ class MarkReader:
     def count(self, rows, x0, y0):
         if not self.supported or not self.digits:
             return None
-        text = self.count_line.read(rows, x0, y0, self.careful)
+        text = self.count_line.read_exact(rows, x0, y0) or self.count_line.read(rows, x0, y0, self.careful)
         if text is UNKNOWN:
             return None
         if text == "":
@@ -354,16 +395,28 @@ class MarkReader:
             return None
         return int(text)
 
+    def count_box(self, rows, x0, y0):
+        """그대로 겹쳐 읽은 숫자 줄의 (오른쪽 끝, 아래 끝)(칸 기준 px, 테두리까지). 그렇게 읽지 못했으면 None."""
+        line = self.count_line.placed_exact(rows, x0, y0) if self.supported else None
+        return line and (self.count_line.x0 + line[-1].x + line[-1].glyph.w, self.count_line.y0 + max(p.y + p.glyph.h for p in line))
+
     def mark(self, rows, x0, y0):
         if not self.supported:
             return UNKNOWN
         if not self.by_rule:
             return self.mark_line.read(rows, x0, y0)
         line = self.mark_line
+        height = MARK_HEIGHT * line.scale
+        # 표시 자체가 또렷한 픽셀만으로 온전한 글자로 보이면 그것부터 읽는다(미가공 젬에는 개수가 없다). 글자를 다 읽었을 때만 쓴다
+        if self.count_line.crisp_height is not None and crisp_area(rows, x0 + line.x0, y0 + line.y0, line.w, line.h, height):
+            sharp = line.area(rows, x0, y0, crisp=True)
+            text = marks_parts.roman(*sharp.pixels(), sharp.w, sharp.h, height, line.anchor_at, line.scale, marks_parts.CRISP_TRACE)
+            if text and from_roman(text) is not None:
+                return text
         # 이 칸의 개수가 또렷한 픽셀만으로 보이면 등급 표시도 그렇게 본다: 밝은 아이콘의 무늬를 표시로 의심하지 않는다
         crisp = bool(self.count_line.crisp(rows, x0, y0))
         area = line.area(rows, x0, y0, crisp=crisp)
-        args = area.w, area.h, MARK_HEIGHT * line.scale, line.anchor_at, line.scale
+        args = area.w, area.h, height, line.anchor_at, line.scale
         text = marks_parts.roman(*area.pixels(), *args, marks_parts.CRISP_TRACE if crisp else marks_parts.TRACE)
         if text == "":      # 흰 글자는 없다. 색 있는 글자(빨간 표시 등)로 읽히면 표시 없음이 아니라 모름이다
             text = UNKNOWN if marks_parts.roman(*line.area(rows, x0, y0, any_hue=True).pixels(), *args) else ""

@@ -20,7 +20,7 @@ from .pricing import PriceBasis
 from .runs import COMPLETED
 from .store import AREA_NAME, SKIPPED, excluded_kinds
 
-KIND_LABELS = {"waystone": "경로석", "tablet": "서판", "jewel": "주얼"}      # 한 칸짜리 뺀 종류의 이름
+KIND_LABELS = {"waystone": "경로석", "tablet": "서판", "jewel": "주얼", "unusable": "붉은 바탕 장비", "remembered": "답한 그림"}      # 한 칸짜리 뺀 종류의 이름
 
 
 def kind_names(kinds):
@@ -29,11 +29,11 @@ def kind_names(kinds):
 
 
 def excluded_text(kinds):
-    """종류마다 센 것(store.excluded_kinds)을 한 줄로: "경로석·서판 3칸, 장비 2개 뺌". 없으면 빈 글."""
-    small = {k: n for k, n in kinds.items() if n and k != "large"}
-    parts = [f"{kind_names(small)} {sum(small.values())}칸"] if small else []
-    parts += [f"장비 {kinds['large']}개"] if kinds.get("large") else []
-    return ", ".join(parts) + " 뺌" if parts else ""
+    """종류마다 센 것(store.excluded_kinds)을 한 줄로: "뺀 것 5: 경로석 2 · 서판 1 · 장비 2". 장비는 여러 칸이어도 하나로 센다. 없으면 빈 글."""
+    kinds = {k: n for k, n in kinds.items() if n}
+    parts = [f"{KIND_LABELS.get(k, k)} {kinds[k]}" for k in (*KIND_LABELS, *sorted(set(kinds) - {*KIND_LABELS, "large"})) if k in kinds]
+    parts += [f"장비 {kinds['large']}"] if "large" in kinds else []
+    return f"뺀 것 {sum(kinds.values())}: {' · '.join(parts)}" if parts else ""
 
 
 @dataclass
@@ -267,7 +267,7 @@ def text(leagues, basis=None):
             if b.unanalyzed:
                 lines.append(f"      분석 전 판 {b.unanalyzed}개 제외(시간·가치에 넣지 않음. 분석되면 들어감)")
             if b.excluded:
-                lines.append(f"      캡처에 찍힌 {excluded_text(b.excluded)}(보상도 모름 칸도 아님)")
+                lines.append(f"      캡처에서 {excluded_text(b.excluded)} (보상도 모름 칸도 아님)")
             for t in b.tablets:
                 lines.append(f"      서판: {tablet_line(t)}")
             for r in b.runs:

@@ -652,6 +652,74 @@ class DeskFlow(TempData):
                 for i, (text, _) in enumerate(cells):
                     self.assertIn(reader.count(pic.rows_rgba(), *pic.origin(i % 5, i // 5)), (None, int(text)))
 
+    def test_a_confirmed_answer_is_not_asked_again_next_time(self):
+        """되물었을 때 맞다고 한 답은 저장되어, 다시 열어 이어서 알려 줄 때 묻지 않는다."""
+        answers = answers_for(1, FIRST) + answers_for(2, SECOND)
+        answers[2]["count"] = "43"      # 34인 칸
+        doubts = {(d["capture_id"], d["row"], d["col"]) for d in self.desk.make(53, answers)["doubts"]}
+        self.assertIn((1, 0, 2), doubts)
+        for a in answers:
+            if (a["capture_id"], a["row"], a["col"]) in doubts:
+                a["sure"] = True
+        self.assertTrue(self.desk.make(53, answers)["saved"])
+        kept = self.desk.cells()["answers"]
+        self.assertEqual({(a["capture_id"], a["row"], a["col"]) for a in kept if a.get("sure")}, doubts)
+        self.assertEqual(self.desk.make(53, kept)["doubts"], [])
+        old = [{k: v for k, v in a.items() if k != "sure"} for a in kept]       # 표시가 없는 옛 파일의 답은 다시 확인한다
+        self.assertIn((1, 0, 2), {(d["capture_id"], d["row"], d["col"]) for d in self.desk.make(53, old)["doubts"]})
+        self.assertTrue(self.desk.make(53, answers_for(1, FIRST), fresh=True)["saved"])     # 처음부터 다시면 표시도 없다
+        self.assertFalse([a for a in self.desk.cells()["answers"] if a.get("sure")])
+
+    def test_a_missing_digit_is_asked_even_when_that_digit_is_unknown(self):
+        """그 숫자가 든 유일한 칸을 잘못 쳐도 되묻는다: 모양은 몰라도 보이는 숫자의 수가 다르다."""
+        cells = [("547", ""), ("20", ""), ("34", ""), ("5", ""), ("4", "")]
+        for typed in ("54", "47", "5547"):
+            with self.subTest(typed=typed):
+                pic = paint(cells)
+                pic.save(os.path.join(self.images, "cap1.png"))
+                answers = answers_for(1, cells)
+                answers[0]["count"] = typed
+                out = self.desk.make(53, answers, fresh=True)
+                self.assertFalse(out["saved"])
+                asked, = [d for d in out["doubts"] if d["col"] == 0 and d["row"] == 0]
+                self.assertEqual((asked["answer"], asked["seen"]), (typed, 3))
+                if typed == "54":       # 7을 아무도 가르쳐 주지 않았다
+                    self.assertIsNone(asked["read"])
+                answers[0].update(count="547", sure=True)
+                self.assertEqual(self.desk.make(53, answers, fresh=True)["doubts"], [])
+
+    def test_a_confirmed_wrong_length_does_not_spoil_the_digits(self):
+        """자릿수를 잘못 친 답을 맞다고 해도 그 답만 쓰지 않는다. 같은 숫자가 든 다른 칸을 답하면 익힌다."""
+        cells = [("547", ""), ("20", ""), ("75", ""), ("47", ""), ("4", ""), ("50", "")]
+        paint(cells).save(os.path.join(self.images, "cap1.png"))
+        for typed in ("54", "5547"):
+            with self.subTest(typed=typed):
+                answers = answers_for(1, cells)
+                answers[0].update(count=typed, sure=True)
+                out = self.desk.make(53, answers, fresh=True)
+                self.assertEqual((out["saved"], out["dropped"], out["missing"]), (True, [], list("13689")))
+                self.assertEqual([(u["row"], u["col"]) for u in out["unusable"]], [(0, 0)])
+                with open(marks_files.data_file(53), encoding="utf-8") as f:
+                    reader = MarkReader(json.load(f), 53)
+                pic = paint(cells)
+                self.assertIn(reader.count(pic.rows_rgba(), *pic.origin(0, 0)), (None, 547))
+
+    def test_touching_digits_are_not_taken_for_a_typo(self):
+        """숫자끼리 닿으면 조각이 답보다 적다. 그것만으로는 묻지 않는다. 넘치게 넓으면 더 많은 것이다."""
+        lay = ml.layouts(self.cfg, 53)["count"]
+        h = lay.ink_height
+        def seen(widths, text):
+            bits = mock.Mock(w=200, h=40)
+            units, x = [], 5
+            for w in widths:
+                units.append(ml.Piece({(x + i, 5 + j) for i in range(w) for j in range(h)}))
+                x += w + 2
+            with mock.patch.object(ml, "find_line", return_value=ml.Found(units, True, bits)):
+                return ml.seen_digits(None, 0, 0, lay, text)
+        for widths, text, want in (([24], "200", None), ([7, 24], "1000", None), ([15], "12", None), ([15, 7], "547", None),
+                                   ([7, 8], "10", None), ([10], "11", None), ([8, 7, 7], "41", 3), ([8], "22", 1), ([24], "20", 0), ([15], "2", 0)):
+            self.assertEqual(seen(widths, text), want, (widths, text))
+
     def test_bad_answers_are_refused(self):
         for bad in ([{"capture_id": 1, "row": 0, "col": 0, "count": "1a"}],
                     [{"capture_id": 1, "row": 0, "col": 0, "count": "0"}],
@@ -663,6 +731,32 @@ class DeskFlow(TempData):
             self.desk.make(53, [{"capture_id": 1, "row": 0, "col": 1, "count": ""}])   # 개수 답이 하나도 없다
         with self.assertRaises(ValueError):
             self.desk.make("53;", answers_for(1, FIRST))
+
+    def test_saved_answers_on_old_captures_come_with_their_picture(self):
+        """찾는 범위(최근 scan_captures장)보다 오래된 캡처에 저장한 답도 되물을 때 그림을 보일 수 있게 캡처를 싣는다."""
+        self.cfg["marks_learn"] = dict(self.cfg["marks_learn"], scan_captures=1)
+        self.assertEqual(set(self.desk.cells()["captures"]), {"2"})
+        self.assertTrue(self.desk.make(53, answers_for(1, FIRST))["saved"])
+        with open(marks_files.data_file(53), encoding="utf-8") as f:
+            profile = json.load(f)
+        profile["made"]["answers"][2]["count"] = "43"       # 34인 칸을 잘못 친 답이 저장돼 있다
+        with open(marks_files.data_file(53), "w", encoding="utf-8") as f:
+            json.dump(profile, f)
+        got = self.desk.cells()
+        self.assertEqual({c["capture_id"] for c in got["cells"]}, {2})
+        self.assertEqual({k: v["id"] for k, v in got["captures"].items()}, {"1": 1, "2": 2})
+        self.assertEqual(set(self.desk._scan[53, 2]["captures"]), {"2"})        # 찾아 둔 것은 그대로다
+        again = [dict(a) for a in got["answers"]] + answers_for(2, SECOND)       # 화면은 저장한 답을 함께 보낸다
+        doubts = self.desk.make(53, again)["doubts"]
+        self.assertIn((1, "43"), [(d["capture_id"], d["answer"]) for d in doubts])
+        self.assertTrue({str(d["capture_id"]) for d in doubts} <= set(got["captures"]))
+
+        os.remove(os.path.join(self.images, "cap1.png"))        # 파일이 없으면 싣지 않고, 되묻지도 않는다
+        self.assertEqual(set(self.desk.cells()["captures"]), {"2"})
+        self.assertNotIn(1, [d["capture_id"] for d in self.desk.make(53, again)["doubts"]])
+        self.store.db.execute("DELETE FROM captures WHERE id=1")        # 기록이 없어도
+        self.assertEqual(set(self.desk.cells()["captures"]), {"2"})
+        self.assertNotIn(1, [d["capture_id"] for d in self.desk.make(53, again)["doubts"]])
 
     def test_answer_for_another_cell_size_capture_is_unusable(self):
         out = self.desk.make(53, answers_for(99, FIRST[:1]) + answers_for(1, FIRST))

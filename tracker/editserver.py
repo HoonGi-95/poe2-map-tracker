@@ -266,10 +266,11 @@ class Server(HTTPServer):
 
     def __init__(self, site, editor, web_dir, captures_dir, token=None, idle_seconds=IDLE_SECONDS, clock=time.monotonic,
                  log=print, request_timeout=REQUEST_TIMEOUT, port=None, view="", leave_seconds=LEAVE_SECONDS,
-                 window_open=lambda: False, regexes=None):
+                 window_open=lambda: False, regexes=None, answers=None):
         """port: 전에 쓰던 포트. 비어 있으면 다시 쓰고(떠 있는 통계 창이 새 서버를 그대로 쓴다), 아니면 빈 포트를 새로 고른다.
         view: 전 서버의 화면이 이 서버로 넘어오며 옮겨 갈 화면. window_open(): 통계 창이 떠 있는지(끄기 직전에만 부른다).
-        regexes: 정규식 목록(regexes.Book). 없으면 그 화면은 비어 있다."""
+        regexes: 정규식 목록(regexes.Book). 없으면 그 화면은 비어 있다.
+        answers: 사용자가 답한 그림들(remember.Book). 없으면 그 화면은 비어 있다."""
         port = port if type(port) is int and 1024 <= port <= 65535 else 0
         try:
             super().__init__(("127.0.0.1", port), Handler)
@@ -282,6 +283,7 @@ class Server(HTTPServer):
         self.leave_seconds = leave_seconds
         self.window_open = window_open
         self.regexes = regexes      # regexes.Book 또는 None(모듈 이름과 같으므로 이 안에서는 모듈을 쓰지 않는다)
+        self.answers = answers
         self.rev = 0                        # 다른 프로세스가 기록을 바꿔 다시 읽은 횟수
         self.pages = {}                     # 열린 화면의 표시 -> 마지막으로 들은 때
         self._icon = None
@@ -487,6 +489,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"items": self.server.regexes.items() if self.server.regexes else []})
             except regexes.RegexError as err:
                 return self._error(500, str(err))
+        if path == "/api/answers":
+            return self._send(200, {"items": self.server.answers.items() if self.server.answers else []})
+        m = re.fullmatch(r"/api/answers/([1-9][0-9]{0,15})/image", path)
+        if m:
+            image = self.server.answers.image(int(m.group(1))) if self.server.answers else None
+            return self._send(200, image, TYPES[".png"]) if image else self._error(404, "그 그림이 없습니다.")
         if path == "/api/edits":
             return self._send(200, {"edits": self.server.editor.list_edits()})
         m = re.fullmatch(r"/api/(batches|runs)/([1-9][0-9]{0,15})", path)
@@ -548,10 +556,11 @@ class Handler(BaseHTTPRequestHandler):
         self.server.heard()
         path = urlsplit(self.path).path
         if path == "/api/shutdown":
-            self._send(200, {"ok": True, "message": "편집 서버를 껐습니다. 이 창은 닫아도 됩니다."})
-            self.server.log("[편집 서버] 화면에서 끄기를 눌러 끕니다.")
-            return self.server.stop()
-        if path not in ("/api/edit", "/api/bye", "/api/marks/make", "/api/marks/delete", "/api/marks/without", "/api/regexes"):
+            self.server.log("[편집 서버] 끄기를 부탁받아 끕니다(화면의 [편집 끝내기], 새 통계, 프로그램 끝내기).")
+            self.server.stop()      # 답보다 먼저: 끝나는 watch는 답을 오래 기다리지 않아, 답을 쓰다 끊겨도 꺼져야 한다
+            return self._send(200, {"ok": True, "message": "편집 서버를 껐습니다. 이 창은 닫아도 됩니다."})
+        if path not in ("/api/edit", "/api/bye", "/api/marks/make", "/api/marks/delete", "/api/marks/without", "/api/regexes",
+                        "/api/answers/forget", "/api/answers/restore"):
             return self._error(404, "없는 주소입니다.")
         if not (self.headers.get("Content-Type") or "").startswith("application/json"):
             return self._error(415, "JSON으로 보내세요.")
@@ -567,6 +576,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True})
         if path == "/api/regexes":
             return self._regexes(body)
+        if path in ("/api/answers/forget", "/api/answers/restore"):
+            return self._forget(body, path.endswith("restore"))
         if path != "/api/edit":
             return self._marks(path, body)
         if not isinstance(body, dict) or body.get("op") not in OPS:
@@ -593,6 +604,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(503, f"기록을 고치지 못했습니다(잠시 뒤 다시): {err}")
         self.server.log(f"[편집] {body['op']}: {result['message']} ({result['ms']}ms)")
         return self._send(200, result)
+
+    def _forget(self, body, back=False):
+        """[답한 그림] 지우기와 방금 지운 것 되돌리기(back). 기록(보상 줄)은 고치지 않는다: 다음 분석부터 그 그림을 다시 묻는다."""
+        which = body.get("id") if isinstance(body, dict) else None
+        if type(which) is not int or which < 1 or self.server.answers is None:
+            return self._error(400, "지울 그림을 읽지 못했습니다.")
+        try:
+            with self.server.lock:
+                done = self.server.answers.restore(which) if back else self.server.answers.forget(which)
+        except sqlite3.Error as err:
+            return self._error(503, f"{'되돌리지' if back else '지우지'} 못했습니다(잠시 뒤 다시): {err}")
+        if back:
+            return self._send(200, {"message": "되돌렸습니다. 지우기 전과 같습니다."}) if done else self._error(
+                409, "되돌리지 못했습니다. 그 사이 답한 그림이 바뀌었습니다. 그 그림이 다시 나오면 다시 답하세요.")
+        if not done:
+            return self._error(409, "이미 지운 그림입니다. 화면을 다시 불러오세요.")
+        return self._send(200, {"message": "지웠습니다. 다음 분석부터 이 그림을 다시 묻습니다."})
 
     def _regexes(self, body):
         """[정규식] 고치기. 데이터 폴더의 목록 파일만 바꾼다. 기록(DB)과 상관없고 편집 기록에 남지 않는다."""

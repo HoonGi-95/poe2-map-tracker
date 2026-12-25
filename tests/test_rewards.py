@@ -648,7 +648,7 @@ class WatchStaysLight(unittest.TestCase):
         out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True).stdout
         for heavy in ("tracker.vision", "tracker.marks", "tracker.inventory", "tracker.gamedata",
                       "tracker.analysis", "tracker.report", "tracker.pricing", "tracker.itemtext", "tracker.large",
-                      "tracker.multicell",
+                      "tracker.multicell", "tracker.vet", "tracker.remember",
                       "tracker.gridfind", "tracker.gridpicker"):
             self.assertNotIn(heavy, out)
         self.assertIn("tracker.clipboard", out)     # 확인: 불러오기는 되었다

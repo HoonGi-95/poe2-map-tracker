@@ -509,7 +509,10 @@ def watch(cfg, replay, image=None, overlay=True):
     try:
         return _watch(cfg, replay, image, overlay, inst)
     finally:
-        inst.close()        # 끝내기를 기다리는 스레드를 깨워 끝내고 뮤텍스를 놓는다(프로세스가 끝나면 어차피 놓인다)
+        try:
+            close_stats()   # 끝내는 길이 무엇이든(트레이, 오버레이, 다시 켜서, 업데이트, Ctrl+C, 오류) 여기를 한 번 지난다
+        finally:
+            inst.close()    # 끝내기를 기다리는 스레드를 깨워 끝내고 뮤텍스를 놓는다(프로세스가 끝나면 어차피 놓인다)
 
 
 def _watch(cfg, replay, image, overlay, inst):
@@ -1053,19 +1056,77 @@ DEFERRED = "[미룸]"     # stats가 글자 모양이 없어 미룬 캡처를 �
 SECONDS_PER_CAPTURE = 2.5   # 분석 예상 시간 안내용(1080p, 21칸 캡처에서 잰 값)
 
 
-def analyze_captures(cfg, store, captures, stop=None):
-    """캡처들을 분석한다(부르는 쪽이 analysislock.held를 잡은 채로). 시작할 때 몇 개인지와 예상 시간을 알리고 한 줄씩 진행을 찍는다."""
+QUICK_SECONDS = 0.5     # 캡처 직후 값을 기다리는 분석이 새로 답한 그림을 넣는 데 쓰는 시간. 넘으면 남은 것은 다음 분석에서 한다
+
+
+def analyze_captures(cfg, store, captures, stop=None, quick=False):
+    """캡처들을 분석한다(부르는 쪽이 analysislock.held를 잡은 채로). 시작할 때 몇 개인지와 예상 시간을 알리고 한 줄씩 진행을 찍는다.
+    quick: 오버레이가 값을 기다리는 분석(analyze_capture). 숫자 모양을 새로 고치지 않고(그래서 못 읽은 칸은 다음 stats가 다시 읽는다)
+    답한 그림도 최근 것부터 QUICK_SECONDS만큼만 넣는다."""
+    from . import remember
     from .actions import now_text
     from .analysis import analyze
+    from .gamedata import GameData
     from .inventory import load_recognizer
 
+    if not quick:
+        refresh_marks(cfg, store)
+    until = time.monotonic() + QUICK_SECONDS
+    told, listed = remember.params(cfg), None
+    if told is not None:
+        data = GameData(paths.path("gamedata"))
+        listed = {(item["category"], item["id"]) for item in data.items()}
+        remember.sync(store.db, image_dir(), told, now_text(), remember.icons_of(data.names_by_icon()),
+                      (lambda: time.monotonic() > until) if quick else stop)
+
+    def load(grid):
+        rec = load_recognizer(cfg, ROOT, grid)
+        rec.memory = remember.load(store.db, grid.cell, told, rec.names, listed)
+        return rec
     print(f"캡처 {len(captures)}개를 분석합니다. 약 {len(captures) * SECONDS_PER_CAPTURE:.0f}초 걸립니다"
           "(아이템이 많으면 더).")
-    return analyze(store, captures, image_dir(), lambda grid: load_recognizer(cfg, ROOT, grid), now_text(), stop=stop)
+    return analyze(store, captures, image_dir(), load, now_text(), stop=stop)
+
+
+def refresh_marks(cfg, store):
+    """이 PC에서 만든 숫자 모양을 저장된 답과 사용자가 적은 개수로 새로 고친다(marks_learn.refresh). 할 일이 없으면 파일만 읽어 본다."""
+    from . import marks_files
+    from .actions import now_text
+
+    for cell in marks_files.made_cells():
+        from .marks_learn import refresh
+        refresh(store.db, image_dir(), cfg, cell, now_text(), print)
+
+
+def recheck_doubtful(cfg, store, stop=None):
+    """장비의 조각을 아이템으로 잘못 적은 칸을 한 번 모름으로 되돌린다(analysis.recheck_doubt)."""
+    from . import vet
+    from .analysis import recheck_doubt
+    from .gamedata import GameData
+    from .inventory import load_matcher
+
+    params = vet.params(cfg)
+    if params is not None and datastate.ready(paths.path("gamedata")) and store.unjudged((vet.DOUBT,)):
+        recheck_doubt(store, image_dir(), lambda grid: load_matcher(cfg, grid), GameData(paths.path("gamedata")).names_by_icon(), params, stop=stop)
+
+
+def recheck_red_cells(cfg, store):
+    """지난 캡처의 모름 칸 가운데 붉은 바탕인 것을 한 번 뺀다(analysis.recheck_red)."""
+    from . import vet
+    from .analysis import recheck_red
+    from .gamedata import GameData
+    from .inventory import load_matcher
+
+    params = vet.params(cfg)
+    if params is not None and datastate.ready(paths.path("gamedata")) and store.unjudged((vet.KIND,)):
+        recheck_red(store, image_dir(), lambda grid: load_matcher(cfg, grid), GameData(paths.path("gamedata")).names_by_icon(), params)
 
 
 def reread_captures(cfg, store, stop=None):
-    """숫자를 (더) 익힌 뒤 한 번: 그 전에 분석한 캡처의 모름 칸을 다시 읽는다(analysis.reread)."""
+    """숫자를 (더) 익힌 뒤 한 번: 그 전에 분석한 캡처의 모름 칸을 다시 읽는다(analysis.reread). 그 전에 숫자 모양을 새로 고치고,
+    잘못 알아본 것 같은 칸을 모름으로 되돌린다(그 칸에 개수를 채워 틀린 기록을 만들지 않게)."""
+    refresh_marks(cfg, store)
+    recheck_doubtful(cfg, store, stop)
     from . import marks_files
     from .actions import now_text
     from .analysis import reread
@@ -1116,6 +1177,7 @@ def recheck_captures(cfg, store):
     if large_items(cfg) is not None:
         recheck_large(store, image_dir(), large_items(cfg))
         recheck_multi_items(cfg, store)
+    recheck_red_cells(cfg, store)   # 끝에: 장비 덩어리로 묶이지 않고 남은 붉은 칸만
 
 
 def recheck_multi_items(cfg, store):
@@ -1217,7 +1279,7 @@ def analyze_capture(cfg, cid):
         with held():
             ready, _, _ = split_by_marks(cfg, store.captures(batch=batch_id, run=run_id))
             if ready:
-                analyze_captures(cfg, store, ready)
+                analyze_captures(cfg, store, ready, quick=True)
     mode = marks_files.analyze_mode(cfg, ROOT, round(source[2]["pitch"]), marks_files.without_cells(cfg))
 
     def value():
@@ -1246,7 +1308,7 @@ def analyze_capture(cfg, cid):
         with held():
             rest = others()
             if rest:
-                analyze_captures(cfg, store, rest)
+                analyze_captures(cfg, store, rest, quick=True)
         tell(**value())
 
 
@@ -1304,10 +1366,60 @@ def stats(cfg, open_browser=True, reanalyze=False, read_only=False):
     icons = datastate.icon_failures_text(paths.path("gamedata"))
     if icons:
         print(f"  {icons}.")
-    if open_browser:
-        from . import statswindow
+    if open_browser and not watch_has_quit():
         url, same = (None, True) if read_only else start_edit_server()
-        statswindow.show(url or path, cfg.get("stats_window"), reuse=same or not url)
+        show_stats(url or path, cfg.get("stats_window"), reuse=same or not url)
+
+
+def show_stats(target, mode, **kw):
+    """통계 화면을 연다(statswindow.show). 프로그램 창으로 열었으면 표시 파일을 남긴다. watch가 끝날 때 이 표시가 있을 때만
+    창을 찾아 닫으므로, 통계를 연 적이 없으면 아무것도 하지 않고, 다른 데이터 폴더로 연 창을 닫을 일도 적다."""
+    from . import statswindow
+    if statswindow.show(target, mode, **kw) in ("app", "front"):
+        try:
+            os.makedirs(paths.path("logs"), exist_ok=True)
+            open(stats_window_mark(), "w").close()
+        except OSError as err:
+            print(f"통계 창을 열었다고 적어 두지 못했습니다(프로그램을 끝낼 때 창이 남을 수 있습니다): {err}")
+
+
+def stats_window_mark():
+    return os.path.join(paths.path("logs"), "stats-window.open")
+
+
+def close_stats():
+    """watch가 끝날 때 한 번: 프로그램이 띄운 통계 창을 닫고 편집 서버를 끈다(docs/web-api.md "프로그램을 끝낼 때").
+    기본 브라우저의 탭은 닫지 않는다. 할 일이 없으면 파일 둘만 본다. 실패해도 끝내기는 계속한다."""
+    try:
+        if os.path.exists(stats_window_mark()):
+            from . import statswindow       # ctypes만 쓰는 작은 모듈. 닫을 창이 있을 수 있을 때만, 끝날 때 불러온다
+            closed = statswindow.close_windows()
+            if closed:
+                print(f"통계 창 {closed}개를 닫았습니다.")
+            os.remove(stats_window_mark())
+    except Exception as err:
+        print(f"통계 창을 닫지 못했습니다: {err}")
+    try:
+        info = edit_server_info()
+        if "token" in info:
+            from .statswindow import process_name
+            # 강제로 꺼진 서버(PC를 끔 등)는 토큰이 남는다. 없는 서버에 연결하려고 기다리지 않는다
+            if process_name(int(info.get("pid") or 0)):
+                stop_edit_server(timeout=QUIT_SERVER_SECONDS)
+    except Exception as err:
+        print(f"편집 서버를 끄지 못했습니다: {err}")
+
+
+def watch_has_quit():
+    """watch가 띄운 명령인데 그 watch가 그 사이 끝났는지. 그러면 통계 창을 열지 않는다(끝낸 뒤에 창이 새로 뜨지 않게)."""
+    from . import instance, menu
+    if not os.environ.get(menu.FROM_WATCH) or instance.running(paths.data_dir()):
+        return False
+    print("프로그램이 끝나서 통계 창을 열지 않습니다.")
+    return True
+
+
+QUIT_SERVER_SECONDS = 1     # 끝낼 때 편집 서버의 답을 기다리는 시간. 답이 늦어도 보낸 부탁은 서버가 차례가 되면 읽고 꺼진다
 
 
 EDIT_SERVER_READY = "[편집 서버] 주소 "
@@ -1375,7 +1487,7 @@ def wait_edit_server_gone(timeout=3):
         time.sleep(0.05)
 
 
-def stop_edit_server():
+def stop_edit_server(timeout=3):
     """전에 띄운 편집 서버가 남아 있으면 끈다(데이터 폴더 logs/stats-server.json의 주소와 토큰으로, 이 PC 안 요청 하나).
     서버가 부탁을 받았으면 True."""
     import urllib.request
@@ -1385,7 +1497,7 @@ def stop_edit_server():
         req = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown", data=b"{}", method="POST", headers={
             "Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}",
             "X-Tracker-Token": str(info["token"])})
-        urllib.request.urlopen(req, timeout=3).close()
+        urllib.request.urlopen(req, timeout=timeout).close()
         return True
     except (OSError, ValueError, KeyError, TypeError):
         return False    # 없거나 이미 꺼졌다
@@ -1422,13 +1534,14 @@ def edit_server(cfg, foreground=False, view=""):
 
     from .marks_learn import Desk
     from .learnwork import Work
+    from . import remember
     from .regexes import Book
     desk = Desk(store.db, cfg, ROOT, image_dir(), now_text, builder.capture_view, log, Work(ROOT, log=log))
     server = editserver.Server(editserver.Site(store.db, builder, now_text(), marks=desk, received=received), editor,
                                os.path.join(ROOT, "web"), image_dir(), log=log,
                                port=edit_server_info().get("port"), view=view,
                                window_open=lambda: statswindow.find_window(statswindow.TITLE),
-                               regexes=Book(paths.path("regexes")))
+                               regexes=Book(paths.path("regexes")), answers=remember.Book(store.db, image_dir(), remember.params(cfg), now_text, data.names_by_icon))
     info_path = os.path.join(logs, "stats-server.json")
     with open(info_path, "w", encoding="utf-8") as f:
         json.dump({"port": server.port, "token": server.token, "pid": os.getpid()}, f)
@@ -1639,11 +1752,10 @@ def glyph_status_text(cfg):
 def open_glyphs(cfg):
     """편집 서버를 띄우고 통계 창에 [숫자 알려 주기]를 연다(이 PC 안. 밖으로 요청하지 않는다). 열었으면 True.
     설정 창의 [알려 주기…]와 오버레이의 [숫자 알려 주기](숨은 명령 open-glyphs)가 쓴다."""
-    from . import statswindow
     view = "#/glyphs"
     url, same = start_edit_server(view=view)
     if url:
-        statswindow.show(url, cfg.get("stats_window"), reuse=same, view=view)
+        show_stats(url, cfg.get("stats_window"), reuse=same, view=view)
     return bool(url)
 
 
@@ -1837,7 +1949,7 @@ def main():
     elif args.cmd == "analyze-waiting":
         analyze_waiting(cfg, args.cell)
     elif args.cmd == "open-glyphs":
-        if not open_glyphs(cfg):
+        if not watch_has_quit() and not open_glyphs(cfg):
             sys.exit("숫자 알려 주기 화면을 열지 못했습니다. [통계]를 누른 뒤 [정리할 것]의 숫자 알려 주기로 가세요.")
     elif args.cmd == "set-grid":
         set_grid(cfg, args.image, args.at, args.shot)

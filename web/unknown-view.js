@@ -46,8 +46,8 @@
         + "경로석·서판·주얼과 여러 칸짜리 장비는 저절로 빠집니다. 여기 남아 있으면 아이콘을 아직 받지 않았거나 확실하지 않은 것이니 똑같이 치우면 됩니다." }));
     const parts = [head, intro];
     if (!editing) {
-      parts.push(h("p", { class: "notice warn", text: ctx.api.mode === "http"
-        ? "편집 서버가 응답하지 않아 보기만 합니다. 고치려면 오버레이의 [통계]로 다시 여세요."
+      parts.push(h("p", { class: "notice warn server-off", text: ctx.api.mode === "http"
+        ? `${window.TrackerAPI.SERVER_OFF} 그때까지는 보기만 합니다.`
         : "이 화면은 보기만 합니다. 고치려면 오버레이의 [통계]로 연 편집 화면(이 PC 안의 편집 서버)에서 하세요." }));
     }
     if (res.locked) {
@@ -158,7 +158,7 @@
       } catch (err) {
         status.textContent = (err && err.message) || String(err);
         status.classList.add("form-error");
-        for (const b of card.querySelectorAll(".uk-actions button")) b.disabled = false;
+        for (const b of card.querySelectorAll(".uk-actions button")) b.disabled = !window.TrackerEdit.alive();
       }
     };
     const ids = () => picked().map((c) => c.id);

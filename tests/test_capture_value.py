@@ -371,7 +371,18 @@ class Words(unittest.TestCase):
         self.assertEqual((p.payload, p.seconds, len(p.buttons)), (5, None, 3))
         p = self.popup(value({"excluded": {"waystone": 1, "large": 2}}))
         self.assertEqual(p.head, "이번 판 약 0.82 div · 164 카오스")
-        self.assertEqual(p.lines, ["아이템 13칸 · 뺀 것 3개(경로석·장비)", "시세 기준 2시간 전", "답하지 않으면 저장됩니다."])
+        self.assertEqual(p.lines, ["아이템 13칸", "뺀 것 3: 경로석 1 · 장비 2", "시세 기준 2시간 전", "답하지 않으면 저장됩니다."])
+
+    def test_left_out_reads_like_the_statistics(self):
+        """뺀 것은 통계와 같은 글이고, 종류가 많으면 옆 창 폭을 넘지 않게 나눈다."""
+        for kinds in ({"waystone": 2, "large": 1}, {"tablet": 1}, {"unusable": 12, "remembered": 10, "large": 10}):
+            self.assertEqual(value_view.cells(value({"excluded": kinds})["run"]), ["아이템 13칸", report.excluded_text(kinds)])
+        every = {k: 12 for k, _ in value_view.KINDS}
+        rows = value_view.cells(value({"unknown": 12, "excluded": every})["run"])
+        self.assertEqual(rows[0], "아이템 13칸 · 모름 12칸")
+        self.assertEqual(" · ".join(rows[1:]), report.excluded_text(every))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(value_view.cells(value()["run"]), ["아이템 13칸"])
 
     def test_at_least(self):
         p = self.popup(value({"unknown": 6, "divine": 0.31, "chaos": 62.0}))

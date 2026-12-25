@@ -365,7 +365,7 @@ class Records(EditBase):
                                            {"capture_id": self.cap(), "row": 1, "col": 1, "kind": "tablet", "rows": 1, "cols": 1}])
         self.assertEqual(res["batch"]["1"]["batch"]["excluded_cells"], 2)
         self.assertEqual(res["batch"]["2"]["batch"]["excluded_cells"], 0)       # 분석 전(NULL)은 0
-        self.assertIn("경로석·서판 2칸 뺌", report.text(report.collect(self.store.db, self.basis), self.basis))
+        self.assertIn("뺀 것 2: 경로석 1 · 서판 1", report.text(report.collect(self.store.db, self.basis), self.basis))
 
     def test_hand_edited_cells_win_on_reanalysis(self):
         cid = self.cap()

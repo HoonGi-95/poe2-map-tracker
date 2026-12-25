@@ -141,13 +141,13 @@ def brightness(cell_sig):
     return sum(cell_sig) * 3 / len(cell_sig)
 
 
-def _prepare(sigs, g):
+def _prepare(sigs, g, skip=None):
     """서명마다 비교할 블록을 미리 골라 둔다.
 
     점수 계산은 칸이 바뀔 때마다 수백 개 아이콘에 대해 되풀이되므로, 칸 서명에서 꺼낼 값의
     위치(itemgetter)와 견줄 아이콘 색을 미리 펼쳐 두고 C로 된 map/sum으로 계산한다.
     """
-    skip = _skip(g)
+    skip = _skip(g) if skip is None else skip
     prepared = []
     for sig in sigs:
         opaque = [i for i in range(g * g) if i not in skip and sig[4 * i + 3] >= OPAQUE]
@@ -234,6 +234,27 @@ class Matcher:
             if not (out and r[1] in self.excluded):
                 return r[0] - ranked[0][0]
         return 999.0
+
+    def knows(self, key):
+        return key in self._by_key
+
+    def emptiness(self, coarse_sig, key):
+        """아이콘 key가 이 칸을 빈칸보다 얼마나 잘 설명하는지: 아이콘과의 점수 / 아이콘 자체와 바탕색의 점수. 1이면 아무것도 없는
+        칸에 그 아이콘을 댄 것과 다를 바 없다. 작고 어두운 아이콘은 거의 빈 칸이면 아무 데나 낮은 점수로 맞으므로 이것으로 거른다."""
+        bg = _background(coarse_sig, COARSE)
+        plain = tuple(bg) * (COARSE * COARSE)
+        prepared = self._by_key[key]
+        return _score(coarse_sig, bg, prepared) / max(1.0, _score(plain, bg, prepared))
+
+    def compare(self, fine_sig, keys, cell, skip):
+        """세밀한 비교를 가릴 블록 skip만 빼고 다시 한 것 [(점수, 아이콘 키)]. 개수 숫자의 자리를 정확히 알 때 그 밖까지 본다(vet.settle)."""
+        bg, out = _background(fine_sig, FINE), []
+        for key in keys:
+            w, h, rows = self.load_icon(key)
+            prepared = _prepare(icon_signatures(rows, w, h, cell, FINE), FINE, skip)
+            if prepared:
+                out.append((_score(fine_sig, bg, prepared), key))
+        return sorted(out)
 
     def match(self, coarse_sig, fine_sig=None, cell=BASE_CELL, only=None):
         """한 자리에서 비교한다. fine_sig는 필요할 때만 계산하도록 함수로 넘긴다."""

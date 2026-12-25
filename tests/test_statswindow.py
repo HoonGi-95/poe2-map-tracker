@@ -5,8 +5,10 @@ import io
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,7 +17,7 @@ import urllib.request
 from unittest import mock
 
 from tracker import __main__ as main
-from tracker import datastate, editserver, gamedata, menu, paths, pricing, settings, statswindow as sw, tray, webdata
+from tracker import datastate, editserver, gamedata, instance, menu, paths, pricing, settings, statswindow as sw, tray, webdata
 from tracker.store import Store
 
 from test_editserver import ITEMS, ServerBase
@@ -140,6 +142,176 @@ class EveryWayUsesOneDoor(unittest.TestCase):
         main.wait_edit_server_gone()
         self.assertEqual(info(), {"port": old["port"]})     # 토큰은 지우고 포트만 남긴다
         self.assertFalse(main.stop_edit_server())
+
+
+class Quitting(unittest.TestCase):
+    """watch가 끝날 때: 통계 창과 편집 서버를 닫는다. 이 PC의 진짜 창은 찾지도 닫지도 않는다(가짜 창 목록)."""
+
+    TAB = f"요약 · Standard · {sw.TITLE} - 프로필 1 - Microsoft\u200b Edge"
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.data, True)
+        self.windows, self.closed, self.looked = [], [], []
+        for patch in (mock.patch.dict(os.environ, {paths.ENV: self.data}),
+                      mock.patch.object(sw, "edge_windows", lambda: self.looked.append(1) or self.windows),
+                      mock.patch.object(sw.close_windows, "__defaults__", (None, lambda hwnd: self.closed.append(hwnd) or True)),
+                      mock.patch("builtins.print")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop(menu.FROM_WATCH, None)
+
+    def opened(self, how="app"):
+        with mock.patch.object(sw, "show", return_value=how):
+            main.show_stats(URL, "app", reuse=True)
+
+    def test_only_our_windows_are_chosen(self):
+        self.windows = [(1, self.TAB), (2, "다른 창"), (3, f"요약 · {sw.READ_ONLY_TITLE}"), (4, f"요약 · Standard · {sw.TITLE}"),
+                        (5, f"{sw.TITLE} 쓰는 법"), (6, f"{sw.READ_ONLY_TITLE} - Microsoft\u200b Edge"), (7, "")]
+        self.opened()
+        main.close_stats()
+        self.assertEqual(self.closed, [3, 4])
+        main.close_stats()                      # 닫은 뒤에는 다시 찾지 않는다
+        self.assertEqual(len(self.looked), 1)
+
+    def test_nothing_was_opened(self):
+        self.windows = [(4, sw.TITLE)]          # 다른 데이터 폴더의 프로그램이 띄운 창일 수 있다
+        with mock.patch.object(main, "stop_edit_server") as stop:
+            main.close_stats()
+        self.assertEqual((self.looked, self.closed, stop.call_count), ([], [], 0))
+
+    def test_browser_tab_is_left_and_server_is_stopped(self):
+        self.windows = [(1, self.TAB)]
+        self.opened("browser")
+        url, _ = main.start_edit_server()
+        self.assertIsNotNone(url)
+        main.close_stats()
+        main.wait_edit_server_gone()
+        self.assertEqual((self.looked, self.closed), ([], []))
+        self.assertNotIn("token", main.edit_server_info())      # 서버가 꺼지며 토큰을 지웠다
+
+    def test_window_already_closed_by_the_user(self):
+        self.opened()
+        main.close_stats()
+        self.assertEqual((self.looked, self.closed), ([1], []))
+
+    def test_silent_server_does_not_hold_the_end(self):
+        """연결은 받고 답하지 않는 서버, 창 찾기 실패: 끝내기는 계속된다."""
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            os.makedirs(paths.path("logs"))
+            with open(os.path.join(paths.path("logs"), "stats-server.json"), "w", encoding="utf-8") as f:
+                json.dump({"port": silent.getsockname()[1], "token": "t", "pid": os.getpid()}, f)
+            self.opened()
+            began = time.monotonic()
+            with mock.patch.object(sw, "edge_windows", side_effect=OSError("시험")):
+                main.close_stats()
+            self.assertLess(time.monotonic() - began, main.QUIT_SERVER_SECONDS + 2)
+
+    def test_server_killed_before_is_not_asked(self):
+        """강제로 꺼진 서버는 토큰이 파일에 남는다. 그 프로세스가 없으면 요청하지 않는다."""
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        pid = gone.pid
+        gone._handle.Close()        # 핸들이 남아 있으면 끝난 프로세스도 열린다
+        with mock.patch.object(main, "edit_server_info", return_value={"port": 1, "token": "t", "pid": pid}), \
+                mock.patch.object(main, "stop_edit_server") as stop:
+            main.close_stats()
+        stop.assert_not_called()
+
+    def test_busy_server_stops_later(self):
+        """다른 연결에 붙잡힌 서버: 끝내기는 기다리지 않고, 서버는 그 연결이 끊긴 뒤(5초) 부탁을 읽고 꺼진다."""
+        self.assertIsNotNone(main.start_edit_server()[0])
+        self.addCleanup(main.wait_edit_server_gone)
+        self.addCleanup(main.stop_edit_server)
+        with socket.create_connection(("127.0.0.1", main.edit_server_info()["port"])):
+            time.sleep(0.3)
+            with mock.patch.object(main, "QUIT_SERVER_SECONDS", 0.3):
+                main.close_stats()
+            self.assertIn("token", main.edit_server_info())
+            main.wait_edit_server_gone(20)
+        self.assertNotIn("token", main.edit_server_info())
+
+    def test_every_end_of_watch_passes_here_once(self):
+        for end in (None, KeyboardInterrupt, RuntimeError):
+            order = mock.Mock()
+            with mock.patch.object(instance, "claim", return_value=order.inst), mock.patch.object(main, "close_stats", order.close_stats), \
+                    mock.patch.object(main, "_watch", side_effect=end):
+                with self.assertRaises(end) if end else contextlib.nullcontext():
+                    main.watch({}, False)
+            self.assertEqual(order.mock_calls, [mock.call.close_stats(), mock.call.inst.close()])
+        with mock.patch.object(instance, "claim", return_value=None), mock.patch.object(main, "already_running"), \
+                mock.patch.object(main, "close_stats") as close:
+            main.watch({}, False)               # 두 번째로 켠 프로그램은 켜져 있는 것의 창을 닫지 않는다
+        close.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 전용")
+    def test_stats_still_running_does_not_open_a_window_afterwards(self):
+        self.assertFalse(main.watch_has_quit())         # 직접 실행한 stats는 watch와 상관없다
+        os.environ[menu.FROM_WATCH] = "1"
+        inst = instance.claim(paths.data_dir())
+        self.assertFalse(main.watch_has_quit())
+        inst.close()
+        self.assertTrue(main.watch_has_quit())
+        Store(paths.path("db"), "Standard").db.close()
+        with mock.patch.object(main, "start_edit_server") as start, mock.patch.object(sw, "show") as show:
+            main.stats(settings.load(ROOT))
+        self.assertEqual((start.call_count, show.call_count), (0, 0))
+
+    def test_launcher_marks_its_commands(self):
+        envs = []
+
+        def popen(cmd, **kw):
+            envs.append(kw["env"])
+            return mock.Mock(wait=lambda: 0)
+        done = threading.Event()
+        menu.Launcher(ROOT, self.data, lambda *a: done.set(), popen=popen).start("stats", ("stats",))
+        self.assertTrue(done.wait(5))
+        self.assertEqual(envs[0][menu.FROM_WATCH], "1")
+
+
+@unittest.skipUnless(sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true",
+                     "진짜 Edge 창을 띄우므로 GitHub Actions에서만")
+class RealEdge(unittest.TestCase):
+    def test_app_window_is_closed_and_the_tab_stays(self):
+        """제목이 같은 앱 창과 보통 탭(임시 프로필): 앱 창만 고르고, 닫기를 부치면 그 창만 닫힌다."""
+        edge = sw.find_edge()
+        if not edge:
+            self.skipTest("Edge가 없음")
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        page = os.path.join(folder, "page.html")
+        with open(page, "w", encoding="utf-8") as f:
+            f.write(f"<!doctype html><meta charset=utf-8><title>요약 · {sw.TITLE}</title><p>시험")
+        profile = f'--user-data-dir="{os.path.join(folder, "profile")}" --no-first-run'
+        started = []
+
+        def start(exe, _verb, args, cwd, _show):
+            started.append(subprocess.Popen(f'"{exe}" {profile} {args}', cwd=cwd))
+
+        def end():
+            for process in started:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True)
+        self.addCleanup(end)
+
+        def until(test, seconds=60):
+            limit = time.monotonic() + seconds
+            while not test() and time.monotonic() < limit:
+                time.sleep(0.2)
+            return test()
+        named = lambda: [w for w in sw.edge_windows() if sw.TITLE in w[1]]
+        start(edge, "open", f'--new-window "{page}"', os.path.dirname(edge), 1)
+        self.assertTrue(until(lambda: len(named()) == 1), sw.edge_windows())
+        tab = named()[0]
+        self.assertEqual(sw.our_windows(), [], ascii(tab))
+        self.assertEqual(sw.show(page, start=start, edge=lambda: edge), "app")
+        self.assertTrue(until(lambda: len(named()) == 2 and sw.our_windows()), ascii(sw.edge_windows()))
+        print("Edge 창 제목:", ascii(named()))
+        began = time.monotonic()
+        self.assertEqual(sw.close_windows(), 1)
+        self.assertTrue(until(lambda: len(named()) == 1, 20), ascii(named()))
+        print(f"닫히기까지 {time.monotonic() - began:.2f}초")
+        time.sleep(1)
+        self.assertEqual([hwnd for hwnd, _ in named()], [tab[0]])
 
 
 class NewCategoryWhileOpen(Base):
@@ -375,7 +547,7 @@ class Page(Base):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(json.loads(run.stdout), {
             "first": [[1280, 800]], "second": [], "small": [[1093, 574]], "tab": [],
-            "ping": True, "title": "요약 · poe2-tracker 통계", "same": 0, "dead": [0, False],
+            "ping": True, "title": "요약 · poe2-tracker 통계", "same": 0, "dead": [0, False], "deadText": True,
             "changed": [1, "#/glyphs"], "badView": [1, "#/batch/3"],
             "bye": ["/api/bye", "POST", True, "t0k", True],
             "quiet": 0, "redrawn": ["reload"], "hidden": [1, "0"], "typing": 1, "after": 2, "glyphs": "forget", "back": 1,

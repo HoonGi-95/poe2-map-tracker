@@ -1,7 +1,8 @@
 """통계 화면을 여는 곳: 프로그램 창(Microsoft Edge의 앱 모드) 또는 기본 브라우저(docs/web-api.md "여는 방법").
 
-- stats, 오버레이의 [통계], 트레이의 [통계 열기], 설정 창의 [알려 주기…]가 모두 show() 하나를 지난다. watch는 이 모듈을
-  불러오지 않는다(stats와 setup이 따로 프로세스로 돈다). Edge도 여는 그때만 찾는다.
+- stats, 오버레이의 [통계], 트레이의 [통계 열기], 설정 창의 [알려 주기…]가 모두 show() 하나를 지난다. watch는 도는
+  동안 이 모듈을 불러오지 않는다(stats와 setup이 따로 프로세스로 돈다). 끝날 때 한 번, 통계 창을 연 적이 있을 때만 불러와
+  그 창을 닫는다(close_windows). Edge도 여는 그때만 찾는다.
 - 앱 모드(--app)는 주소창과 탭이 없는 보통 창이다. 게임 위에 떠 있지 않고, 게임에 아무것도 보내지 않으며 화면을 읽지 않는다.
 - 사용자의 평소 Edge 프로필로 연다. 전용 프로필은 디스크를 수십 MB 쓰고 Windows의 Microsoft 계정으로 저절로 로그인·동기화된다.
 - 크기는 명령 줄(--window-size)로 주지 않는다. 그 값은 Edge 프로세스 전체에 걸려 사용자가 나중에 여는 창까지 바꾸고, Edge가 이미
@@ -22,6 +23,7 @@ APP_QUERY = "?window=app"                   # 프로그램 창으로 열었다�
 EDGE_APP_PATH = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe"
 WINDOW_CLASS = "Chrome_WidgetWin_1"         # Edge의 최상위 창
 SW_SHOWNORMAL, SW_RESTORE = 1, 9
+WM_CLOSE = 0x0010
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
@@ -52,7 +54,8 @@ def edge_args(url):
     return subprocess.list2cmdline([f"--app={url}", "--no-first-run"])
 
 
-def _exe_name(pid):
+def process_name(pid):
+    """프로세스의 실행 파일 이름(소문자). 없거나 볼 수 없으면 ""."""
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.OpenProcess.restype = wintypes.HANDLE
     k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -88,7 +91,7 @@ def edge_windows():
         pid = wintypes.DWORD()
         u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value not in names:
-            names[pid.value] = _exe_name(pid.value)
+            names[pid.value] = process_name(pid.value)
         if names[pid.value] == "msedge.exe":
             u.GetWindowTextW(hwnd, text, 512)
             out.append((hwnd, text.value))
@@ -101,6 +104,24 @@ def edge_windows():
 def find_window(title, windows=None):
     """제목이 title로 끝나는 Edge 창. 보통 탭으로 연 것은 제목 뒤에 브라우저 이름이 붙어 걸리지 않는다. 없으면 None."""
     return next((hwnd for hwnd, text in (edge_windows() if windows is None else windows) if text.endswith(title)), None)
+
+
+def our_windows(windows=None):
+    """프로그램이 띄운 통계 창 모두(고치는 화면과 읽기 전용). 고르는 기준은 find_window와 같다."""
+    return [hwnd for hwnd, text in (edge_windows() if windows is None else windows)
+            if text.endswith((TITLE, READ_ONLY_TITLE))]
+
+
+def post_close(hwnd):
+    """창의 [X]를 누른 것과 같은 닫기를 부친다. 답을 기다리지 않는다(창이 멈춰 있어도 걸리지 않게)."""
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    return bool(u.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+
+
+def close_windows(windows=None, post=post_close):
+    """통계 창을 닫는다. 닫기를 부친 창의 수. Edge 프로세스는 건드리지 않는다(사용자의 다른 창도 그 프로세스에 있다)."""
+    return sum(bool(post(hwnd)) for hwnd in our_windows(windows))
 
 
 def bring_front(hwnd):

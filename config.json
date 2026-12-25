@@ -5,7 +5,7 @@
     "C:/Program Files (x86)/Grinding Gear Games/Path of Exile 2/logs/Client.txt",
     "C:/Program Files (x86)/Steam/steamapps/common/Path of Exile 2/logs/Client.txt"
   ],
-  "map_area_prefixes": ["Map", "ExpeditionLogBook"],
+  "map_area_prefixes": ["Map", "ExpeditionLogBook", "Conquerors"],
   "home_area_prefixes": ["Hideout"],
   "excluded_area_prefixes": [],
   "town_area_suffixes": ["_town"],
@@ -106,6 +106,15 @@
     {"kind": "jewel", "where": {"craftable.category": "Jewel"}},
     {"kind": "jewel", "where": {"namespace": "UNIQUE"}, "base_of": "jewel"}
   ],
+  "vet": {
+    "enabled": true,
+    "red_min": 30,
+    "red_ratio": 2.2,
+    "keep_categories": ["LineageSupportGems", "UncutGems"]
+  },
+  "remember": {
+    "enabled": true
+  },
   "large_items": {
     "enabled": true,
     "backgrounds": [[2, 2, 29], [43, 2, 2]],

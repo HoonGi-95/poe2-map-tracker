@@ -30,7 +30,7 @@ from .statswindow import READ_ONLY_TITLE, TITLE
 from .store import AREA_NAME, SKIPPED, excluded_kinds, excluded_list
 
 SHOWN = (COMPLETED, SKIPPED, ACTIVE)     # 묶음 상세에 넣는 판. abandoned는 통계에 없다
-WEB_FILES = ("style.css", "api.js", "app.js", "options.css", "options-view.js", "unknown-view.js", "glyphs-view.js",
+WEB_FILES = ("style.css", "api.js", "app.js", "options.css", "options-view.js", "unknown-view.js", "glyphs-view.js", "answers-view.js",
              "regex-view.js", "deaths-view.js")
 # index.html에서 데이터를 부르는 줄의 자리. 개발용 web/index.html은 모의 데이터 줄(MOCK_SLOT)이고, 실행 파일에 넣는
 # index.html은 그 줄을 뺀 자리 표시(PACKED_SLOT, tools/build_exe.py가 바꿈. docs/distribution.md). 어느 쪽이든 바꿔 쓴다
@@ -177,7 +177,7 @@ class Builder:
                 caps.setdefault(row[0], []).append(dict(zip(("id", "taken_at", "image", "grid", "analyzed_at",
                                                              "unknown", "source", "excluded"), row[1:])))
         cap_ids = sorted(c["id"] for cs in caps.values() for c in cs)
-        cols = ("id", "capture_id", "row", "col", "item_id", "category", "name", "count", "guess", "source", "rows", "cols")
+        cols = ("id", "capture_id", "row", "col", "item_id", "category", "name", "count", "guess", "source", "rows", "cols", "remembered")
         for chunk in _chunks(cap_ids):
             for row in self.db.execute(
                     f"SELECT {', '.join(cols)} FROM rewards WHERE capture_id IN ({', '.join('?' * len(chunk))})"
@@ -350,7 +350,8 @@ class Builder:
             if self.editable:       # 편집 화면: 보상 줄 하나하나(고치고 지울 단위)
                 resp["rewards"] = [{k: w[k] for k in ("id", "capture_id", "row", "col", "item_id", "category", "name",
                                                        "count", "guess", "source")}
-                                   | {"rows": w["rows"] or 1, "cols": w["cols"] or 1} for w in run_rewards]
+                                   | {"rows": w["rows"] or 1, "cols": w["cols"] or 1, "remembered": bool(w["remembered"])}
+                                   for w in run_rewards]
             run_resps[str(s["id"])] = resp
         return summary, batch_resp, run_resps
 

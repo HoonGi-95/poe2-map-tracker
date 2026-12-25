@@ -100,7 +100,7 @@ const editing = {
 const sandbox = { console, setTimeout, clearTimeout, setInterval: () => 0, addEventListener: () => {}, document, location: { hash: "#/batch/5" } };
 sandbox.window = sandbox;
 const batchLabel = (id, name) => (name ? `${name} · 묶음 ${id}` : `묶음 ${id}`);       // api.js와 같게
-sandbox.TrackerAPI = { editing, batchLabel };
+sandbox.TrackerAPI = { editing, batchLabel, onLost: () => {}, SERVER_OFF: "꺼짐" };
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(process.argv[2], "edit.js"), "utf8"), sandbox);
 const TE = sandbox.TrackerEdit;
@@ -128,10 +128,10 @@ const openB = Object.assign({}, closed, { id: 6, status: "open", closed_at: null
   const out = {};
 
   // 편집 서버가 아니면 칸을 더하지 않는다
-  sandbox.TrackerAPI = { editing: null, batchLabel };
+  sandbox.TrackerAPI = { editing: null, batchLabel, onLost: () => {}, SERVER_OFF: "꺼짐" };
   out.noName = TE.nameButton(closed, ctx);
   out.noEditing = TE.rowAction("batches", { league: "Standard" }, ctx);
-  sandbox.TrackerAPI = { editing, batchLabel };
+  sandbox.TrackerAPI = { editing, batchLabel, onLost: () => {}, SERVER_OFF: "꺼짐" };
 
   // 묶음 목록
   const rowB = TE.rowAction("batches", { league: "Standard" }, ctx);

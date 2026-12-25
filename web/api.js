@@ -32,6 +32,14 @@
 
   // ---- HTTP 구현 (편집 서버)
 
+  // 서버에 닿지 못했을 때 어느 화면에서나 같은 안내. lostHooks: 그때 부를 함수들(TrackerAPI.onLost로 단다)
+  const SERVER_OFF = "편집 서버가 꺼졌습니다. 오버레이의 [통계]로 다시 여세요.";
+  const lostHooks = [];
+  function lost() {
+    for (const fn of lostHooks) fn();
+    return new ApiError(SERVER_OFF, 0);
+  }
+
   async function get(path, params) {
     const url = new URL(path, window.location.href);
     for (const [k, v] of Object.entries(params || {})) {
@@ -41,7 +49,7 @@
     try {
       res = await fetch(url, { headers: { Accept: "application/json" }, cache: "no-store", credentials: "same-origin" });
     } catch (err) {
-      throw new ApiError("프로그램의 통계 서버에 연결하지 못했습니다.", 0);
+      throw lost();
     }
     let body = null;
     try {
@@ -83,7 +91,7 @@
       res = null;
     }
     wrote();     // 응답을 받기 전에 서버는 고치기를 마쳤다. 그 뒤 화면이 다시 그리면 새 값을 읽는다
-    if (!res) throw new ApiError("편집 서버에 연결하지 못했습니다. 서버가 꺼졌으면 오버레이의 [통계]로 다시 여세요.", 0);
+    if (!res) throw lost();
     let out = null;
     try {
       out = await res.json();
@@ -129,6 +137,10 @@
     /** 숫자 알려 주기: 물어볼 칸(캡처를 읽어 찾는다, 처음 몇 초), 익히기(되물을 칸이 없으면 저장하고 계산을 띄운다), 계산 진행, 지우기 */
     marksCells: (cell) => get("/api/marks/cells", { cell }),
     marksMake: (cell, answers, fresh) => post("/api/marks/make", { cell, answers, fresh }),
+    /** 답한 그림: 기억한 답들과 지우기(다음 분석부터 다시 묻는다) */
+    answers: () => get("/api/answers"),
+    answersForget: (id) => post("/api/answers/forget", { id }),
+    answersRestore: (id) => post("/api/answers/restore", { id }),      // 방금 지운 것을 되돌리기
     /** 정규식 목록 고치기: {op: add | lines | update | delete | move, ...} -> {items, message} */
     regex: (body) => post("/api/regexes", body),
     marksWork: () => get("/api/marks/work"),
@@ -670,6 +682,9 @@
     editing,
     /** 쓰는 요청(편집 서버로 고치기)을 보낸 뒤마다 fn()을 부른다. 화면이 읽어 둔 응답을 버리는 데 쓴다 */
     afterWrite: (fn) => { if (typeof fn === "function") writeHooks.push(fn); },
+    /** 편집 서버에 닿지 못했을 때마다 fn()을 부른다(edit.js가 서버가 꺼졌는지 확인한다) */
+    onLost: (fn) => { if (typeof fn === "function") lostHooks.push(fn); },
+    SERVER_OFF,
     ApiError,
     /** 리그 목록과 지금 설정된 리그 */
     leagues: () => impl.leagues(),
